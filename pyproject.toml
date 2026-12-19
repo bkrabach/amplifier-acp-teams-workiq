@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "amplifier-acp-teams-workiq"
+version = "0.1.0"
+description = "WorkIQ-backed Microsoft Teams conversation adapter for Amplifier Constellation ACP agents"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "click>=8.1.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+teams-workiq = "amplifier_acp_teams_workiq.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/amplifier_acp_teams_workiq"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

@@ -1,0 +1,8 @@
+title = "Amplifier ACP Teams WorkIQ"
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic test tokens in automated test fixtures"
+paths = ['''^tests/.*\.py$''']
+regexes = ['''secret-tok''']

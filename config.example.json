@@ -1,0 +1,54 @@
+{
+  "workiq": {
+    "bridge_url": "http://127.0.0.1:47910",
+    "token_file": "~/Library/Application Support/WorkIQBridge/auth-token",
+    "timeout_seconds": 30.0,
+    "protocol_version": "2026-07-28"
+  },
+  "polling": {
+    "chat_poll_seconds": 3.0,
+    "channel_poll_seconds": 15.0,
+    "top_chats": 25,
+    "max_backoff_seconds": 60.0
+  },
+  "state_dir": "~/Library/Application Support/AmplifierTeamsWorkIQ",
+  "working_indicator": "both",
+  "working_reaction": "👀",
+  "status_update_min_seconds": 2.5,
+  "agents": {
+    "soren": {
+      "display_name": "Soren",
+      "aliases": ["soren"],
+      "command": "/path/to/AgentInstance/soren/bin/agent-instance",
+      "args": ["acp", "--home", "/path/to/AgentInstance/soren"],
+      "token_file": "/path/to/AgentInstance/soren/secrets/acp-token",
+      "cwd": "/path/to/AgentInstance/soren/workspace",
+      "timeout_seconds": 300.0,
+      "reply_prefix": "**[{display_name} · AI]**\n\n"
+    }
+  },
+  "chats": [
+    {
+      "kind": "chat",
+      "chat_id": "19:example-dedicated-chat@thread.v2",
+      "label": "Dedicated Soren Chat",
+      "trigger": "all",
+      "default_agent": "soren",
+      "allowed_agents": ["soren"],
+      "allow_self_messages": true,
+      "history_limit": 15,
+      "enabled": true
+    },
+    {
+      "kind": "chat",
+      "chat_id": "19:example-shared-team-chat@thread.v2",
+      "label": "Shared Team Chat",
+      "trigger": "prefix",
+      "default_agent": null,
+      "allowed_agents": ["soren"],
+      "allow_self_messages": true,
+      "history_limit": 20,
+      "enabled": true
+    }
+  ]
+}

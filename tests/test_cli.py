@@ -1,0 +1,69 @@
+"""CLI smoke tests via Click CliRunner."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from click.testing import CliRunner
+
+from amplifier_acp_teams_workiq.cli import main
+
+
+def test_cli_init_add_status_and_launchagent(tmp_path: Path) -> None:
+    runner = CliRunner()
+    cfg_path = tmp_path / "config.json"
+
+    r_init = runner.invoke(main, ["--config", str(cfg_path), "init", "--no-auto-detect"])
+    assert r_init.exit_code == 0, r_init.output
+    assert cfg_path.is_file()
+
+    r_agent = runner.invoke(
+        main,
+        [
+            "--config",
+            str(cfg_path),
+            "add-agent",
+            "soren",
+            "--name",
+            "Soren",
+            "--command",
+            "/usr/local/bin/agent-instance",
+            "--arg",
+            "acp",
+            "--cwd",
+            str(tmp_path),
+        ],
+    )
+    assert r_agent.exit_code == 0, r_agent.output
+
+    r_chat = runner.invoke(
+        main,
+        [
+            "--config",
+            str(cfg_path),
+            "add-chat",
+            "19:demo@thread.v2",
+            "--label",
+            "Demo Chat",
+            "--trigger",
+            "all",
+            "--default-agent",
+            "soren",
+        ],
+    )
+    assert r_chat.exit_code == 0, r_chat.output
+
+    r_status = runner.invoke(main, ["--config", str(cfg_path), "status"])
+    assert r_status.exit_code == 0, r_status.output
+    assert "soren" in r_status.output
+    assert "Demo Chat" in r_status.output
+
+    r_plist = runner.invoke(main, ["--config", str(cfg_path), "launchagent"])
+    assert r_plist.exit_code == 0, r_plist.output
+    assert "io.constellation.teams-workiq-adapter" in r_plist.output
+
+    r_rm_chat = runner.invoke(main, ["--config", str(cfg_path), "remove-chat", "19:demo@thread.v2"])
+    assert r_rm_chat.exit_code == 0, r_rm_chat.output
+
+    r_rm_agent = runner.invoke(main, ["--config", str(cfg_path), "remove-agent", "soren"])
+    assert r_rm_agent.exit_code == 0, r_rm_agent.output
