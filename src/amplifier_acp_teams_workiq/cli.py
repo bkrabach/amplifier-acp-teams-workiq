@@ -352,7 +352,7 @@ def doctor(ctx: click.Context) -> None:
                     f"[OK] WorkIQ bridge: status={health.get('status')} "
                     f"tools={health.get('tools_count')} upstream_ready={health.get('upstream_ready')}"
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 click.echo(f"[FAIL] WorkIQ bridge health: {exc}")
                 return False
 
@@ -362,7 +362,7 @@ def doctor(ctx: click.Context) -> None:
                     f"[OK] M365 identity: {me.get('displayName')} "
                     f"({me.get('mail') or me.get('userPrincipalName')})"
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 click.echo(f"[FAIL] M365 /me lookup: {exc}")
                 ok = False
 

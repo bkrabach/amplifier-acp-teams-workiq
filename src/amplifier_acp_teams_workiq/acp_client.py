@@ -6,8 +6,9 @@ import asyncio
 import itertools
 import json
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 from amplifier_acp_teams_workiq.config import AgentConfig
 from amplifier_acp_teams_workiq.routing import IncomingMessage
@@ -157,7 +158,7 @@ class AcpClient:
                 proc.terminate()
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=3.0)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     proc.kill()
                     await proc.wait()
         for task in (self._reader_task, self._stderr_task):
@@ -267,7 +268,7 @@ class AcpClient:
         effective_timeout = timeout if timeout is not None else self.agent.timeout_seconds
         try:
             return await asyncio.wait_for(fut, timeout=effective_timeout)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             self._pending.pop(req_id, None)
             raise AcpError(f"ACP request {method!r} timed out after {effective_timeout}s") from exc
 

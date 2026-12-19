@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from amplifier_acp_teams_workiq.acp_client import (
     AcpTurnResult,
@@ -130,7 +131,7 @@ class _WorkingIndicator:
             try:
                 await self._adapter._set_reaction(self._msg, self._reaction)
                 self._reaction_set = True
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.debug("Working reaction skipped (%s)", exc)
 
         if self._use_message:
@@ -152,7 +153,7 @@ class _WorkingIndicator:
                         sender_id=self._adapter.my_user_id or "",
                         sender_name=self._agent.display_name,
                     )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.warning("Could not post working placeholder (%s)", exc)
 
     def schedule_status(self, label: str) -> None:
@@ -182,7 +183,7 @@ class _WorkingIndicator:
                 )
                 self._last_status = next_label
                 self._last_patch_at = time.monotonic()
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.debug("Status placeholder update skipped (%s)", exc)
                 return
 
@@ -201,7 +202,7 @@ class _WorkingIndicator:
             self._reaction_set = False
             try:
                 await self._adapter._unset_reaction(self._msg, self._reaction)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 logger.debug("Clearing working reaction skipped (%s)", exc)
 
     async def finish_with_reply(self, html_reply: str) -> tuple[str, str]:
@@ -212,7 +213,7 @@ class _WorkingIndicator:
                 try:
                     await self._adapter._update_reply(self._msg, self.placeholder_id, html_reply)
                     return self.placeholder_id, self.placeholder_created_at
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     logger.warning("In-place edit failed (%s); posting fresh reply", exc)
             sent = await self._adapter._send_reply(self._msg, html_reply)
             return str(sent.get("id") or ""), str(sent.get("createdDateTime") or "")
@@ -229,8 +230,8 @@ class _WorkingIndicator:
                         self.placeholder_id,
                         format_working_html(self._agent, "No reply needed."),
                     )
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:
+                    logger.debug("Updating pass placeholder skipped (%s)", exc)
         finally:
             await self._clear_reaction()
 
@@ -247,8 +248,8 @@ class _WorkingIndicator:
                             "Couldn't complete this turn — check adapter logs.",
                         ),
                     )
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:
+                    logger.debug("Updating error placeholder skipped (%s)", exc)
         finally:
             await self._clear_reaction()
 
@@ -351,14 +352,14 @@ class TeamsWorkIQAdapter:
                 delay = min(backoff * 2.0, self.config.polling.max_backoff_seconds)
                 backoff = delay
                 logger.warning("WorkIQ poll error (%s); retrying in %.1fs", exc, delay)
-            except Exception as exc:  # noqa: BLE001
+            except Exception:
                 delay = min(backoff * 2.0, self.config.polling.max_backoff_seconds)
                 backoff = delay
-                logger.exception("Unexpected poll failure (%s); retrying in %.1fs", exc, delay)
+                logger.exception("Unexpected poll failure; retrying in %.1fs", delay)
 
             try:
                 await asyncio.wait_for(stop.wait(), timeout=delay)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
 
     # -- Chat polling -------------------------------------------------------
@@ -608,7 +609,7 @@ class TeamsWorkIQAdapter:
                 rule.label or msg.conversation_key,
                 sent_id or "unknown",
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             await indicator.finish_error()
             err = str(exc)
             stats.errors.append(f"{agent.id}/{msg.message_id}: {err}")

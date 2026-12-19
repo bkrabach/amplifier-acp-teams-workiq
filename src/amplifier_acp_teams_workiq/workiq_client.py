@@ -8,8 +8,9 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Any, Self
 
 from amplifier_acp_teams_workiq.config import WorkIQConfig
 
@@ -202,7 +203,7 @@ class WorkIQClient:
     async def close(self) -> None:
         return None
 
-    async def __aenter__(self) -> WorkIQClient:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *_: object) -> None:
@@ -262,7 +263,7 @@ class WorkIQClient:
                 status_code=resp.status_code,
             )
         envelope = resp.json()
-        if "error" in envelope and envelope["error"]:
+        if envelope.get("error"):
             raise WorkIQError(f"MCP RPC error: {envelope['error']}")
         result = envelope.get("result")
         if not isinstance(result, dict):

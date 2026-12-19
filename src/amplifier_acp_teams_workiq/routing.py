@@ -13,10 +13,10 @@ from amplifier_acp_teams_workiq.config import AgentConfig, ChatRuleConfig
 # Embedded invisible marker on every adapter-posted message as a secondary echo firewall
 # (the primary firewall is SQLite sent_messages message_id tracking).
 AGENT_MARKER_ATTR = "data-acp-workiq-agent"
-AGENT_MARKER_RE = re.compile(r'data-acp-workiq-agent\s*=\s*["\']([a-z0-9_-]+)["\']', re.I)
+AGENT_MARKER_RE = re.compile(r'data-acp-workiq-agent\s*=\s*["\']([a-z0-9_-]+)["\']', re.IGNORECASE)
 
 # Fallback visible attribution banner detector (in case Teams strips custom attributes).
-VISIBLE_ATTRIBUTION_RE = re.compile(r"^\s*\[[^\]\n]{1,64}\s*·\s*AI\]\s*", re.I)
+VISIBLE_ATTRIBUTION_RE = re.compile(r"^\s*\[[^\]\n]{1,64}\s*·\s*AI\]\s*", re.IGNORECASE)
 
 MAX_TEAMS_REPLY_CHARS = 20_000
 
