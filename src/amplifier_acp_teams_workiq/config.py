@@ -9,11 +9,60 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 VALID_TRIGGERS = ("all", "prefix")
 VALID_KINDS = ("chat", "channel")
 VALID_WORKING_INDICATORS = ("both", "message", "reaction", "none")
+VALID_TRANSPORTS = ("stdio", "wss")
 AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+TLS_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+MAX_TOKEN_FILE_BYTES = 8192
+
+
+def normalize_tls_sha256(value: str) -> str:
+    """Normalize a SHA-256 certificate fingerprint to 64 lowercase hex characters."""
+    cleaned = value.strip().lower()
+    if cleaned.startswith("sha256:"):
+        cleaned = cleaned[len("sha256:") :]
+    cleaned = cleaned.replace(":", "").replace("-", "").replace(" ", "")
+    if not TLS_SHA256_RE.match(cleaned):
+        raise ValueError(
+            "tls_sha256 must be a 64-character hex SHA-256 fingerprint "
+            "(optional 'sha256:' prefix and ':' separators allowed)"
+        )
+    return cleaned
+
+
+def normalize_acp_wss_url(raw_url: str) -> str:
+    """Validate and normalize an agent-instance.wss/1 remote ACP endpoint URL.
+
+    Matches Constellation ``agent-instance`` rules:
+    - Only ``https://`` or ``wss://`` schemes are accepted (encrypted transport required).
+    - Credentials in URL userinfo and query parameters are rejected.
+    - ``https`` is upgraded to ``wss`` and ``/api/v1/acp`` is appended when absent.
+    """
+    raw = raw_url.strip()
+    if not raw:
+        raise ValueError("Remote ACP agent requires a non-empty url")
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("wss", "https"):
+        raise ValueError("Remote ACP url must use wss:// or https:// (plaintext transport is not allowed)")
+    if not parsed.hostname:
+        raise ValueError(f"Remote ACP url must include a hostname: {raw_url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Put authentication in token_file/token_env, not in the agent url")
+    if parsed.query:
+        raise ValueError("Remote ACP url must not contain query parameters; pass credentials via headers")
+
+    path = parsed.path or ""
+    if not path or path == "/":
+        path = "/api/v1/acp"
+    elif not path.endswith("/api/v1/acp"):
+        path = f"{path.rstrip('/')}/api/v1/acp"
+
+    return urlunsplit(("wss", parsed.netloc, path, "", ""))
 
 
 def default_state_dir() -> Path:
@@ -58,6 +107,21 @@ class PollingConfig:
     channel_poll_seconds: float = 15.0
     top_chats: int = 25
     max_backoff_seconds: float = 60.0
+    adaptive_polling: bool = True
+    idle_chat_poll_seconds: float | None = None
+    idle_channel_poll_seconds: float | None = None
+    idle_after_polls: int = 10
+    idle_backoff_factor: float = 1.5
+
+    def effective_idle_chat_poll_seconds(self) -> float:
+        if self.idle_chat_poll_seconds is not None:
+            return max(self.idle_chat_poll_seconds, self.chat_poll_seconds)
+        return self.chat_poll_seconds * 10.0
+
+    def effective_idle_channel_poll_seconds(self) -> float:
+        if self.idle_channel_poll_seconds is not None:
+            return max(self.idle_channel_poll_seconds, self.channel_poll_seconds)
+        return self.channel_poll_seconds * 6.0
 
     def validate(self) -> None:
         if self.chat_poll_seconds < 1.0:
@@ -68,13 +132,59 @@ class PollingConfig:
             raise ValueError("polling.top_chats must be between 1 and 50")
         if self.max_backoff_seconds < self.chat_poll_seconds:
             raise ValueError("polling.max_backoff_seconds must be >= chat_poll_seconds")
+        if self.idle_chat_poll_seconds is not None and self.idle_chat_poll_seconds < self.chat_poll_seconds:
+            raise ValueError("polling.idle_chat_poll_seconds must be >= chat_poll_seconds")
+        if (
+            self.idle_channel_poll_seconds is not None
+            and self.idle_channel_poll_seconds < self.channel_poll_seconds
+        ):
+            raise ValueError("polling.idle_channel_poll_seconds must be >= channel_poll_seconds")
+        if self.idle_after_polls < 1:
+            raise ValueError("polling.idle_after_polls must be >= 1")
+        if self.idle_backoff_factor <= 1.0:
+            raise ValueError("polling.idle_backoff_factor must be > 1.0")
+
+
+@dataclass(slots=True)
+class LoggingConfig:
+    file_path: str | None = None
+    max_bytes: int = 5 * 1024 * 1024
+    backup_count: int = 3
+    error_summary_interval_seconds: float = 300.0
+
+    def resolved_file_path(self) -> Path | None:
+        if not self.file_path or not self.file_path.strip():
+            return None
+        return expand_path(self.file_path)
+
+    def validate(self) -> None:
+        if self.max_bytes < 1024:
+            raise ValueError("logging.max_bytes must be >= 1024")
+        if self.backup_count < 0:
+            raise ValueError("logging.backup_count must be >= 0")
+        if self.error_summary_interval_seconds < 0:
+            raise ValueError("logging.error_summary_interval_seconds must be >= 0")
+
+
+def _read_private_token_file(path: Path) -> str:
+    """Read an ACP bearer token from a small regular file without leaking contents on error."""
+    if not path.is_file():
+        raise ValueError(f"ACP token file does not exist or is not a regular file: {path}")
+    stat = path.stat()
+    if stat.st_size > MAX_TOKEN_FILE_BYTES:
+        raise ValueError(f"ACP token file exceeds {MAX_TOKEN_FILE_BYTES} bytes: {path}")
+    raw = path.read_text(encoding="utf-8")
+    token = raw.strip()
+    if not token or any(ch.isspace() for ch in token):
+        raise ValueError(f"ACP token file is empty or contains whitespace: {path}")
+    return token
 
 
 @dataclass(slots=True)
 class AgentConfig:
     id: str
     display_name: str
-    command: str
+    command: str = ""
     args: list[str] = field(default_factory=list)
     aliases: list[str] = field(default_factory=list)
     token_file: str | None = None
@@ -82,6 +192,12 @@ class AgentConfig:
     timeout_seconds: float = 300.0
     reply_prefix: str = "**[{display_name} · AI]**\n\n"
     env: dict[str, str] = field(default_factory=dict)
+    transport: Literal["stdio", "wss"] = "stdio"
+    url: str | None = None
+    token: str | None = field(default=None, repr=False)
+    token_env: str | None = None
+    ca_cert: str | None = None
+    tls_sha256: str | None = None
 
     def effective_aliases(self) -> list[str]:
         seen: set[str] = set()
@@ -102,6 +218,41 @@ class AgentConfig:
     def resolved_cwd(self) -> Path:
         return expand_path(self.cwd)
 
+    def resolved_wss_url(self) -> str:
+        if not self.url:
+            raise ValueError(f"Agent {self.id!r} with transport='wss' requires url")
+        return normalize_acp_wss_url(self.url)
+
+    def resolved_ca_cert(self) -> Path | None:
+        if not self.ca_cert or not self.ca_cert.strip():
+            return None
+        return expand_path(self.ca_cert)
+
+    def normalized_tls_sha256(self) -> str | None:
+        if not self.tls_sha256 or not self.tls_sha256.strip():
+            return None
+        return normalize_tls_sha256(self.tls_sha256)
+
+    def resolve_bearer_token(self) -> str:
+        """Resolve bearer token from token / token_env / token_file without exposing it in errors."""
+        if self.token is not None:
+            cleaned = self.token.strip()
+            if not cleaned or any(ch.isspace() for ch in cleaned):
+                raise ValueError(f"Agent {self.id!r} has an invalid inline bearer token")
+            return cleaned
+        if self.token_env:
+            env_val = os.environ.get(self.token_env, "").strip()
+            if not env_val or any(ch.isspace() for ch in env_val):
+                raise ValueError(
+                    f"Agent {self.id!r} bearer token env var {self.token_env!r} is unset or invalid"
+                )
+            return env_val
+        if self.token_file:
+            return _read_private_token_file(expand_path(self.token_file))
+        raise ValueError(
+            f"Agent {self.id!r} with transport='wss' requires token_file, token_env, or token"
+        )
+
     def validate(self) -> None:
         if not AGENT_ID_RE.match(self.id):
             raise ValueError(
@@ -109,8 +260,27 @@ class AgentConfig:
             )
         if not self.display_name.strip():
             raise ValueError(f"Agent {self.id!r} requires a non-empty display_name")
-        if not self.command.strip():
-            raise ValueError(f"Agent {self.id!r} requires a non-empty command")
+        if self.transport not in VALID_TRANSPORTS:
+            raise ValueError(
+                f"Agent {self.id!r} has invalid transport {self.transport!r}; "
+                f"expected one of {VALID_TRANSPORTS}"
+            )
+        if self.transport == "stdio":
+            if not self.command.strip():
+                raise ValueError(f"Agent {self.id!r} requires a non-empty command")
+        else:
+            self.resolved_wss_url()
+            has_auth = bool(
+                (self.token and self.token.strip())
+                or (self.token_env and self.token_env.strip())
+                or (self.token_file and self.token_file.strip())
+            )
+            if not has_auth:
+                raise ValueError(
+                    f"Agent {self.id!r} with transport='wss' requires token_file, token_env, or token"
+                )
+            if self.tls_sha256:
+                self.normalized_tls_sha256()
         if self.timeout_seconds <= 0:
             raise ValueError(f"Agent {self.id!r} timeout_seconds must be positive")
 
@@ -184,6 +354,7 @@ class ChatRuleConfig:
 class AdapterConfig:
     workiq: WorkIQConfig = field(default_factory=WorkIQConfig)
     polling: PollingConfig = field(default_factory=PollingConfig)
+    logging: LoggingConfig = field(default_factory=LoggingConfig)
     state_dir: str = field(default_factory=lambda: str(default_state_dir()))
     working_indicator: Literal["both", "message", "reaction", "none"] = "both"
     working_reaction: str = "👀"
@@ -212,6 +383,7 @@ class AdapterConfig:
     def validate(self) -> None:
         self.workiq.validate()
         self.polling.validate()
+        self.logging.validate()
         if self.working_indicator not in VALID_WORKING_INDICATORS:
             raise ValueError(
                 f"Invalid working_indicator {self.working_indicator!r}; "
@@ -236,10 +408,13 @@ class AdapterConfig:
         for agent_id, agent in self.agents.items():
             data = asdict(agent)
             data.pop("id", None)
+            if data.get("token") is None:
+                data.pop("token", None)
             agents_dict[agent_id] = data
         return {
             "workiq": asdict(self.workiq),
             "polling": asdict(self.polling),
+            "logging": asdict(self.logging),
             "state_dir": self.state_dir,
             "working_indicator": self.working_indicator,
             "working_reaction": self.working_reaction,
@@ -252,6 +427,7 @@ class AdapterConfig:
     def from_dict(cls, raw: dict[str, Any]) -> AdapterConfig:
         workiq = WorkIQConfig(**(raw.get("workiq") or {}))
         polling = PollingConfig(**(raw.get("polling") or {}))
+        logging_cfg = LoggingConfig(**(raw.get("logging") or {}))
         state_dir = raw.get("state_dir") or str(default_state_dir())
         working_indicator = raw.get("working_indicator", "both")
         working_reaction = raw.get("working_reaction", "👀")
@@ -265,6 +441,7 @@ class AdapterConfig:
         cfg = cls(
             workiq=workiq,
             polling=polling,
+            logging=logging_cfg,
             state_dir=state_dir,
             working_indicator=working_indicator,
             working_reaction=working_reaction,

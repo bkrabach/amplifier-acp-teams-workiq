@@ -4,21 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from amplifier_acp_teams_workiq.acp_client import AcpTurnResult
-from amplifier_acp_teams_workiq.adapter import TeamsWorkIQAdapter
+from amplifier_acp_teams_workiq.adapter import AdaptivePollSchedule, TeamsWorkIQAdapter
 from amplifier_acp_teams_workiq.config import (
     AdapterConfig,
     AgentConfig,
     ChatRuleConfig,
+    LoggingConfig,
     PollingConfig,
 )
+from amplifier_acp_teams_workiq.logging_utils import ErrorDeduplicator
 from amplifier_acp_teams_workiq.store import StateStore
-from amplifier_acp_teams_workiq.workiq_client import ChatSummary, WorkIQAuthError
+from amplifier_acp_teams_workiq.workiq_client import ChatSummary, WorkIQAuthError, WorkIQError
 
 
 class FakeWorkIQ:
@@ -338,5 +341,158 @@ async def test_auth_required_bubbles_once_writes_status_and_clears_on_recovery(
         assert not status_path.exists()
         stop.set()
         await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        store.close()
+
+
+def test_adaptive_poll_schedule_steps_up_on_idle_and_snaps_back_on_activity() -> None:
+    cfg = PollingConfig(
+        chat_poll_seconds=3.0,
+        channel_poll_seconds=15.0,
+        adaptive_polling=True,
+        idle_chat_poll_seconds=30.0,
+        idle_channel_poll_seconds=90.0,
+        idle_after_polls=3,
+        idle_backoff_factor=2.0,
+    )
+    sched = AdaptivePollSchedule(cfg)
+
+    # Quiet polls 1 & 2 stay at active cadence
+    assert sched.record_poll(had_activity=False) == 3.0
+    assert sched.record_poll(had_activity=False) == 3.0
+    assert not sched.is_idle_backed_off
+
+    # Quiet poll 3+ smoothly steps up to idle cap
+    assert sched.record_poll(had_activity=False) == 6.0
+    assert sched.current_channel_interval == 30.0
+    assert sched.is_idle_backed_off
+    assert sched.record_poll(had_activity=False) == 12.0
+    assert sched.record_poll(had_activity=False) == 24.0
+    assert sched.record_poll(had_activity=False) == 30.0
+    assert sched.record_poll(had_activity=False) == 30.0
+    assert sched.current_channel_interval == 90.0
+
+    # Activity snaps BOTH chat and channel intervals immediately back to active cadence
+    assert sched.record_poll(had_activity=True) == 3.0
+    assert sched.current_channel_interval == 15.0
+    assert sched.consecutive_idle_polls == 0
+    assert not sched.is_idle_backed_off
+
+    # Disabled adaptive polling stays fixed
+    fixed = AdaptivePollSchedule(PollingConfig(chat_poll_seconds=3.0, adaptive_polling=False))
+    for _ in range(20):
+        assert fixed.record_poll(had_activity=False) == 3.0
+
+
+@pytest.mark.asyncio
+async def test_adapter_adaptive_polling_and_error_deduplication_in_poll_loop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    class FlakyFetchWorkIQ(FakeWorkIQ):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_mode: str | None = "fetch"
+
+        async def list_recent_chats(self, top: int = 25) -> list[ChatSummary]:
+            if self.fail_mode == "fetch":
+                raise WorkIQError("Unknown tool: 'fetch'")
+            if self.fail_mode == "unexpected":
+                raise RuntimeError("boom unexpected")
+            return await super().list_recent_chats(top=top)
+
+    wiq = FlakyFetchWorkIQ()
+    wiq.chats["19:dedicated"] = [_graph_msg("101", "Baseline message")]
+
+    clock = [100.0]
+    dedup = ErrorDeduplicator(summary_interval_seconds=60.0, clock=lambda: clock[0])
+
+    cfg = AdapterConfig(
+        state_dir=str(tmp_path / "state"),
+        polling=PollingConfig(
+            chat_poll_seconds=3.0,
+            max_backoff_seconds=60.0,
+            adaptive_polling=True,
+            idle_chat_poll_seconds=30.0,
+            idle_after_polls=2,
+            idle_backoff_factor=2.0,
+        ),
+        logging=LoggingConfig(error_summary_interval_seconds=60.0),
+        agents={"soren": AgentConfig(id="soren", display_name="Soren", command="/bin/true")},
+        chats=[
+            ChatRuleConfig(
+                kind="chat",
+                chat_id="19:dedicated",
+                label="Dedicated",
+                trigger="all",
+                default_agent="soren",
+            )
+        ],
+    )
+    store = StateStore(tmp_path / "state.sqlite3")
+
+    async def fake_runner(
+        agent: AgentConfig, prompt: str, prior_session: str | None
+    ) -> AcpTurnResult:
+        return AcpTurnResult(
+            session_id="sess-1",
+            text="Done",
+            passed=False,
+            stop_reason="end_turn",
+            agent_info={},
+            session_loaded=False,
+        )
+
+    adapter = TeamsWorkIQAdapter(
+        cfg,
+        workiq=wiq,  # type: ignore[arg-type]
+        store=store,
+        turn_runner=fake_runner,  # type: ignore[arg-type]
+        error_deduplicator=dedup,
+        dry_run=True,
+    )
+    try:
+        with caplog.at_level(logging.INFO, logger="amplifier_acp_teams_workiq"):
+            # 1. Repeated identical WorkIQ errors: 1st logs full warning, next 4 suppressed
+            backoff = 3.0
+            for _ in range(5):
+                _, backoff = await adapter._run_poll_step(backoff)
+                clock[0] += 5.0
+            err_records = [r for r in caplog.records if "Unknown tool: 'fetch'" in r.getMessage()]
+            assert len(err_records) == 1
+
+            # 2. After summary interval elapses, emits concise summary with count
+            clock[0] += 60.0
+            _, backoff = await adapter._run_poll_step(backoff)
+            summary_records = [r for r in caplog.records if "suppressed 5x" in r.getMessage()]
+            assert len(summary_records) == 1
+            assert "total 6x" in summary_records[0].getMessage()
+
+            # 3. Switch to unexpected RuntimeError: logs full traceback once, suppresses repeats
+            wiq.fail_mode = "unexpected"
+            clock[0] += 5.0
+            _, backoff = await adapter._run_poll_step(backoff)
+            for _ in range(3):
+                clock[0] += 5.0
+                _, backoff = await adapter._run_poll_step(backoff)
+            tb_records = [r for r in caplog.records if "Unexpected poll failure" in r.getMessage()]
+            assert len(tb_records) == 1
+            assert tb_records[0].exc_info is not None
+
+            # 4. Recover -> emits recovery summary for suppressed repeats
+            wiq.fail_mode = None
+            delay, backoff = await adapter._run_poll_step(backoff)
+            assert any("Poll recovered after repeated error" in r.getMessage() for r in caplog.records)
+            assert delay == 3.0  # 1st quiet (baseline) poll stays active
+
+            # 5. Subsequent quiet polls step up adaptively
+            delay2, backoff = await adapter._run_poll_step(backoff)
+            assert delay2 == 6.0
+            delay3, backoff = await adapter._run_poll_step(backoff)
+            assert delay3 == 12.0
+
+            # 6. New human message snaps immediately back to active 3.0s cadence
+            wiq.chats["19:dedicated"].insert(0, _graph_msg("102", "Wake up Soren"))
+            delay_active, backoff = await adapter._run_poll_step(backoff)
+            assert delay_active == 3.0
     finally:
         store.close()

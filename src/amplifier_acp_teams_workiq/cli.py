@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import signal
 import sys
 from pathlib import Path
@@ -29,18 +28,14 @@ from amplifier_acp_teams_workiq.launchagent import (
     render_launchagent_xml,
     write_launchagent_plist,
 )
+from amplifier_acp_teams_workiq.logging_utils import configure_logging
 from amplifier_acp_teams_workiq.routing import html_to_text
 from amplifier_acp_teams_workiq.store import StateStore
 from amplifier_acp_teams_workiq.workiq_client import WorkIQClient
 
 
 def _configure_logging(verbose: bool) -> None:
-    level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    configure_logging(verbose=verbose)
 
 
 def _upsert_rule(config: AdapterConfig, new_rule: ChatRuleConfig) -> None:
@@ -63,6 +58,7 @@ def main(ctx: click.Context, config_path: Path | None, verbose: bool) -> None:
     _configure_logging(verbose)
     ctx.ensure_object(dict)
     ctx.obj["config_path"] = config_path or default_config_path()
+    ctx.obj["verbose"] = verbose
 
 
 @main.command()
@@ -107,10 +103,29 @@ def init(
 @main.command("add-agent")
 @click.argument("agent_id")
 @click.option("--name", "display_name", required=True, help="Display name (e.g., Soren).")
-@click.option("--command", required=True, help="ACP executable path.")
-@click.option("--arg", "args", multiple=True, help="Repeated command argument.")
+@click.option(
+    "--transport",
+    type=click.Choice(["stdio", "wss"]),
+    default="stdio",
+    show_default=True,
+    help="ACP transport: local 'stdio' subprocess or remote 'wss' (agent-instance.wss/1).",
+)
+@click.option("--command", default="", help="Local ACP executable path (required for stdio).")
+@click.option("--arg", "args", multiple=True, help="Repeated command argument (stdio).")
+@click.option("--url", default=None, help="Remote AgentInstance wss:// or https:// URL (wss).")
 @click.option("--alias", "aliases", multiple=True, help="Additional @alias trigger names.")
-@click.option("--token-file", default=None, help="Optional private ACP --token-file path.")
+@click.option(
+    "--token-file",
+    default=None,
+    help="Private ACP bearer token file path (stdio --token-file or wss Authorization).",
+)
+@click.option("--token-env", default=None, help="Environment variable holding bearer token (wss).")
+@click.option("--ca-cert", default=None, help="Optional PEM CA/cert file for WSS TLS trust.")
+@click.option(
+    "--tls-sha256",
+    default=None,
+    help="Optional server leaf certificate SHA-256 fingerprint pin (wss).",
+)
 @click.option("--cwd", default=".", help="Working directory passed to ACP session/new.")
 @click.option(
     "--reply-prefix",
@@ -122,10 +137,15 @@ def add_agent(
     ctx: click.Context,
     agent_id: str,
     display_name: str,
+    transport: Literal["stdio", "wss"],
     command: str,
     args: tuple[str, ...],
+    url: str | None,
     aliases: tuple[str, ...],
     token_file: str | None,
+    token_env: str | None,
+    ca_cert: str | None,
+    tls_sha256: str | None,
     cwd: str,
     reply_prefix: str,
 ) -> None:
@@ -137,14 +157,22 @@ def add_agent(
         id=slug,
         display_name=display_name,
         aliases=list(aliases) or [slug],
+        transport=transport,
         command=command,
         args=list(args),
+        url=url,
         token_file=token_file,
+        token_env=token_env,
+        ca_cert=ca_cert,
+        tls_sha256=tls_sha256,
         cwd=cwd,
         reply_prefix=reply_prefix,
     )
-    save_config(config, cfg_path)
-    click.echo(f"Saved agent '{slug}' ({display_name}) to {cfg_path}")
+    try:
+        save_config(config, cfg_path)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Saved agent '{slug}' ({display_name}, transport={transport}) to {cfg_path}")
 
 
 @main.command("add-chat")
@@ -382,10 +410,11 @@ def doctor(ctx: click.Context) -> None:
             if res.ok:
                 title = res.agent_info.get("title") or res.agent_info.get("name") or agent_id
                 click.echo(
-                    f"[OK] Agent '{agent_id}' ({title}): ACP v1 ready, loadSession={res.load_session}"
+                    f"[OK] Agent '{agent_id}' ({title}) [{agent.transport}]: "
+                    f"ACP v1 ready, loadSession={res.load_session}"
                 )
             else:
-                click.echo(f"[FAIL] Agent '{agent_id}': {res.error}")
+                click.echo(f"[FAIL] Agent '{agent_id}' [{agent.transport}]: {res.error}")
                 ok = False
 
         click.echo(
@@ -401,10 +430,24 @@ def doctor(ctx: click.Context) -> None:
 @main.command()
 @click.option("--once", is_flag=True, help="Run a single poll cycle and exit.")
 @click.option("--dry-run", is_flag=True, help="Run routing and ACP turns without posting to Teams.")
+@click.option(
+    "--log-file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Optional rotating log file path (overrides logging.file_path in config).",
+)
 @click.pass_context
-def run(ctx: click.Context, once: bool, dry_run: bool) -> None:
+def run(ctx: click.Context, once: bool, dry_run: bool, log_file: Path | None) -> None:
     """Run the Teams <-> WorkIQ <-> Constellation ACP adapter."""
     config = load_config(ctx.obj["config_path"])
+    effective_log_file = log_file or config.logging.resolved_file_path()
+    if effective_log_file is not None:
+        configure_logging(
+            verbose=bool(ctx.obj.get("verbose")),
+            log_file=effective_log_file,
+            max_bytes=config.logging.max_bytes,
+            backup_count=config.logging.backup_count,
+        )
 
     async def _run() -> None:
         adapter = TeamsWorkIQAdapter(config, dry_run=dry_run)
@@ -440,7 +483,18 @@ def status(ctx: click.Context, limit: int) -> None:
     store = StateStore(config.db_path())
     try:
         click.echo(f"Config: {ctx.obj['config_path']}")
-        click.echo(f"Agents ({len(config.agents)}): {', '.join(sorted(config.agents)) or '(none)'}")
+        agent_summary = ", ".join(
+            f"{aid} ({config.agents[aid].transport})" for aid in sorted(config.agents)
+        )
+        click.echo(f"Agents ({len(config.agents)}): {agent_summary or '(none)'}")
+        if config.polling.adaptive_polling:
+            click.echo(
+                f"Polling: active={config.polling.chat_poll_seconds:.1f}s "
+                f"-> idle={config.polling.effective_idle_chat_poll_seconds():.1f}s "
+                f"(after {config.polling.idle_after_polls} quiet polls)"
+            )
+        else:
+            click.echo(f"Polling: fixed={config.polling.chat_poll_seconds:.1f}s")
         click.echo(f"Allowlisted conversations ({len(config.chats)}):")
         for rule in config.chats:
             state = "enabled" if rule.enabled else "disabled"

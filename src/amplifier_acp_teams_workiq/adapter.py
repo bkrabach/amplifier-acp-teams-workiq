@@ -20,7 +20,13 @@ from amplifier_acp_teams_workiq.acp_client import (
     build_turn_prompt,
     run_agent_turn,
 )
-from amplifier_acp_teams_workiq.config import AdapterConfig, AgentConfig, ChatRuleConfig
+from amplifier_acp_teams_workiq.config import (
+    AdapterConfig,
+    AgentConfig,
+    ChatRuleConfig,
+    PollingConfig,
+)
+from amplifier_acp_teams_workiq.logging_utils import ErrorDeduplicator
 from amplifier_acp_teams_workiq.routing import (
     IncomingMessage,
     detect_adapter_marker,
@@ -90,6 +96,47 @@ class PollStats:
     replies_sent: int = 0
     passed: int = 0
     errors: list[str] = field(default_factory=list)
+
+
+class AdaptivePollSchedule:
+    """Smoothly steps up idle poll cadence and snaps back immediately on new activity."""
+
+    def __init__(self, config: PollingConfig) -> None:
+        self.config = config
+        self.consecutive_idle_polls: int = 0
+        self.current_chat_interval: float = config.chat_poll_seconds
+        self.current_channel_interval: float = config.channel_poll_seconds
+
+    @property
+    def is_idle_backed_off(self) -> bool:
+        return self.current_chat_interval > self.config.chat_poll_seconds
+
+    def record_poll(self, *, had_activity: bool) -> float:
+        """Update cadence from the completed poll and return the next chat sleep interval."""
+        if had_activity:
+            self.consecutive_idle_polls = 0
+            self.current_chat_interval = self.config.chat_poll_seconds
+            self.current_channel_interval = self.config.channel_poll_seconds
+            return self.current_chat_interval
+
+        self.consecutive_idle_polls += 1
+        if (
+            not self.config.adaptive_polling
+            or self.consecutive_idle_polls < self.config.idle_after_polls
+        ):
+            self.current_chat_interval = self.config.chat_poll_seconds
+            self.current_channel_interval = self.config.channel_poll_seconds
+            return self.current_chat_interval
+
+        self.current_chat_interval = min(
+            self.current_chat_interval * self.config.idle_backoff_factor,
+            self.config.effective_idle_chat_poll_seconds(),
+        )
+        self.current_channel_interval = min(
+            self.current_channel_interval * self.config.idle_backoff_factor,
+            self.config.effective_idle_channel_poll_seconds(),
+        )
+        return self.current_chat_interval
 
 
 def _normalize_graph_message(
@@ -294,6 +341,7 @@ class TeamsWorkIQAdapter:
         store: StateStore | None = None,
         turn_runner: TurnRunner | None = None,
         on_auth_required: AuthAlertCallback | None = None,
+        error_deduplicator: ErrorDeduplicator | None = None,
         dry_run: bool = False,
     ) -> None:
         self.config = config
@@ -310,6 +358,10 @@ class TeamsWorkIQAdapter:
         self._last_channel_poll: float = 0.0
         self._auth_failed: bool = False
         self._last_auth_alert_at: float = 0.0
+        self._poll_schedule = AdaptivePollSchedule(config.polling)
+        self._error_dedup = error_deduplicator or ErrorDeduplicator(
+            summary_interval_seconds=config.logging.error_summary_interval_seconds
+        )
 
     def _auth_status_path(self) -> Path:
         return self.config.resolved_state_dir() / "workiq-auth-status.json"
@@ -393,15 +445,88 @@ class TeamsWorkIQAdapter:
         now = time.monotonic()
         if channel_rules and (
             force_channels
-            or (now - self._last_channel_poll) >= self.config.polling.channel_poll_seconds
+            or (now - self._last_channel_poll) >= self._poll_schedule.current_channel_interval
         ):
             self._last_channel_poll = now
             await self._poll_channels(channel_rules, stats)
 
         return stats
 
+    def _log_poll_error(
+        self,
+        exc: BaseException,
+        *,
+        delay: float,
+        label: str,
+        include_traceback: bool = False,
+    ) -> None:
+        decision = self._error_dedup.record_error(exc)
+        if decision.previous_summary:
+            logger.warning("%s", decision.previous_summary)
+        if decision.action == "emit_full":
+            if include_traceback:
+                logger.exception("%s; retrying in %.1fs", label, delay)
+            else:
+                logger.warning("%s (%s); retrying in %.1fs", label, exc, delay)
+        elif decision.action == "emit_summary":
+            exc_type, msg = decision.key
+            detail = f"{exc_type}: {msg}" if msg else exc_type
+            logger.warning(
+                "Repeated poll error (suppressed %dx in last %.0fs, total %dx): %s (retrying in %.1fs)",
+                decision.suppressed_count,
+                decision.elapsed_seconds,
+                decision.total_count,
+                detail,
+                delay,
+            )
+
+    async def _run_poll_step(self, backoff: float) -> tuple[float, float]:
+        """Run a single poll step and return ``(sleep_delay, next_error_backoff)``."""
+        try:
+            stats = await self.poll_once()
+            self._clear_auth_required()
+            recovery = self._error_dedup.record_success()
+            if recovery:
+                logger.info("%s", recovery)
+            had_activity = bool(stats.messages_observed or stats.turns_dispatched)
+            was_backed_off = self._poll_schedule.is_idle_backed_off
+            delay = self._poll_schedule.record_poll(had_activity=had_activity)
+            if had_activity and was_backed_off:
+                logger.debug("Activity detected; snapping poll interval back to %.1fs", delay)
+            if stats.turns_dispatched:
+                logger.info(
+                    "Poll cycle: observed=%d dispatched=%d replies=%d passed=%d",
+                    stats.messages_observed,
+                    stats.turns_dispatched,
+                    stats.replies_sent,
+                    stats.passed,
+                )
+            return delay, self.config.polling.chat_poll_seconds
+        except WorkIQAuthError as exc:
+            self._record_auth_required(exc)
+            delay = self.config.polling.max_backoff_seconds
+            return delay, delay
+        except RateLimitError as exc:
+            delay = min(max(exc.retry_after, backoff), self.config.polling.max_backoff_seconds)
+            next_backoff = min(delay * 1.5, self.config.polling.max_backoff_seconds)
+            self._log_poll_error(exc, delay=delay, label="Rate limited by Graph/WorkIQ")
+            return delay, next_backoff
+        except WorkIQError as exc:
+            delay = min(backoff * 2.0, self.config.polling.max_backoff_seconds)
+            self._log_poll_error(exc, delay=delay, label="WorkIQ poll error")
+            return delay, delay
+        except Exception as exc:
+            delay = min(backoff * 2.0, self.config.polling.max_backoff_seconds)
+            self._log_poll_error(
+                exc,
+                delay=delay,
+                label="Unexpected poll failure",
+                include_traceback=True,
+            )
+            return delay, delay
+
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
-        """Continuously watch Teams with fast single-query polling and 429 backoff."""
+        """Continuously watch Teams with adaptive polling, 429 backoff, and error dedup."""
         stop = stop_event or asyncio.Event()
         backoff = self.config.polling.chat_poll_seconds
         try:
@@ -409,43 +534,15 @@ class TeamsWorkIQAdapter:
         except WorkIQAuthError as exc:
             self._record_auth_required(exc)
         logger.info(
-            "Teams WorkIQ adapter started (%d chat rules, %d channel rules, poll=%.1fs)",
+            "Teams WorkIQ adapter started (%d chat rules, %d channel rules, poll=%.1fs, adaptive=%s)",
             len(self.config.chat_rules()),
             len(self.config.channel_rules()),
             self.config.polling.chat_poll_seconds,
+            self.config.polling.adaptive_polling,
         )
 
         while not stop.is_set():
-            delay = self.config.polling.chat_poll_seconds
-            try:
-                stats = await self.poll_once()
-                self._clear_auth_required()
-                backoff = self.config.polling.chat_poll_seconds
-                if stats.turns_dispatched:
-                    logger.info(
-                        "Poll cycle: observed=%d dispatched=%d replies=%d passed=%d",
-                        stats.messages_observed,
-                        stats.turns_dispatched,
-                        stats.replies_sent,
-                        stats.passed,
-                    )
-            except WorkIQAuthError as exc:
-                self._record_auth_required(exc)
-                delay = self.config.polling.max_backoff_seconds
-                backoff = delay
-            except RateLimitError as exc:
-                delay = min(max(exc.retry_after, backoff), self.config.polling.max_backoff_seconds)
-                backoff = min(delay * 1.5, self.config.polling.max_backoff_seconds)
-                logger.warning("Rate limited by Graph/WorkIQ; sleeping %.1fs", delay)
-            except WorkIQError as exc:
-                delay = min(backoff * 2.0, self.config.polling.max_backoff_seconds)
-                backoff = delay
-                logger.warning("WorkIQ poll error (%s); retrying in %.1fs", exc, delay)
-            except Exception:
-                delay = min(backoff * 2.0, self.config.polling.max_backoff_seconds)
-                backoff = delay
-                logger.exception("Unexpected poll failure; retrying in %.1fs", delay)
-
+            delay, backoff = await self._run_poll_step(backoff)
             try:
                 await asyncio.wait_for(stop.wait(), timeout=delay)
             except TimeoutError:
