@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -106,11 +107,19 @@ def test_normalize_wss_url_and_tls_sha256() -> None:
     assert normalize_acp_wss_url("https://host.ts.net:8443") == "wss://host.ts.net:8443/api/v1/acp"
     assert normalize_acp_wss_url("wss://host.ts.net:8443/") == "wss://host.ts.net:8443/api/v1/acp"
     assert (
-        normalize_acp_wss_url("https://host.ts.net/agents/ring#frag")
+        normalize_acp_wss_url("wss://host.ts.net:8443/api/v1/acp")
+        == "wss://host.ts.net:8443/api/v1/acp"
+    )
+    assert (
+        normalize_acp_wss_url("wss://host.ts.net:8443/api/v1/acp/")
+        == "wss://host.ts.net:8443/api/v1/acp"
+    )
+    assert (
+        normalize_acp_wss_url("https://host.ts.net/agents/ring/api/v1/acp/#frag")
         == "wss://host.ts.net/agents/ring/api/v1/acp"
     )
     assert (
-        normalize_acp_wss_url("wss://host.ts.net:8443/api/v1/acp")
+        normalize_acp_wss_url("https://host.ts.net:8443/welcome#frag")
         == "wss://host.ts.net:8443/api/v1/acp"
     )
 
@@ -133,6 +142,8 @@ def test_normalize_wss_url_and_tls_sha256() -> None:
 def test_wss_agent_config_roundtrip_and_secret_redaction(tmp_path: Path) -> None:
     token_file = tmp_path / "acp-token"
     token_file.write_text("super-secret-token-value\n", encoding="utf-8")
+    if os.name == "posix":
+        token_file.chmod(0o600)
     agent = AgentConfig(
         id="field-support",
         display_name="Field Support",
@@ -146,6 +157,7 @@ def test_wss_agent_config_roundtrip_and_secret_redaction(tmp_path: Path) -> None
         state_dir=str(tmp_path / "state"),
         polling=PollingConfig(
             chat_poll_seconds=3.0,
+            adaptive_polling=True,
             idle_chat_poll_seconds=30.0,
             idle_channel_poll_seconds=90.0,
             idle_after_polls=8,
@@ -166,6 +178,7 @@ def test_wss_agent_config_roundtrip_and_secret_redaction(tmp_path: Path) -> None
     assert loaded_agent.resolved_wss_url() == "wss://agent-host.example.ts.net:8443/api/v1/acp"
     assert loaded_agent.resolve_bearer_token() == "super-secret-token-value"
     assert loaded_agent.normalized_tls_sha256() == "ab" * 32
+    assert loaded.polling.adaptive_polling is True
     assert loaded.polling.idle_after_polls == 8
     assert loaded.logging.backup_count == 2
 
@@ -176,6 +189,7 @@ def test_wss_agent_config_roundtrip_and_secret_redaction(tmp_path: Path) -> None
         transport="wss",
         url="wss://host.ts.net:8443/api/v1/acp",
         token="do-not-print-this-token",
+        cwd="/srv/agent/workspace",
     )
     inline.validate()
     assert "do-not-print-this-token" not in repr(inline)
@@ -188,11 +202,40 @@ def test_wss_agent_validation_and_legacy_config_compatibility(tmp_path: Path) ->
         display_name="Remote",
         transport="wss",
         url="wss://host.ts.net:8443/api/v1/acp",
+        cwd="/srv/agent/workspace",
     )
     with pytest.raises(ValueError, match="requires token_file, token_env, or token"):
         bad.validate()
 
-    # Legacy v0.1/v0.2 config without transport/adaptive/logging keys still loads cleanly
+    # Remote WSS agent must specify an explicit absolute remote cwd (rejects default "." and relative)
+    for bad_cwd in (".", "", "workspace", "~/workspace"):
+        bad_cwd_agent = AgentConfig(
+            id="remote",
+            display_name="Remote",
+            transport="wss",
+            url="wss://host.ts.net:8443/api/v1/acp",
+            token="tok",
+            cwd=bad_cwd,
+        )
+        with pytest.raises(ValueError, match="explicit absolute remote cwd"):
+            bad_cwd_agent.validate()
+
+    # Windows absolute remote cwd is accepted on POSIX host too
+    win_remote = AgentConfig(
+        id="win-remote",
+        display_name="Win Remote",
+        transport="wss",
+        url="wss://win-host.ts.net:8443/api/v1/acp",
+        token="tok",
+        cwd=r"C:\Users\agent\workspace",
+    )
+    win_remote.validate()
+
+    # LoggingConfig rejects backup_count < 1 (0 disables RotatingFileHandler rotation)
+    with pytest.raises(ValueError, match="backup_count must be >= 1"):
+        LoggingConfig(backup_count=0).validate()
+
+    # Legacy v0.1/v0.2 config without transport/adaptive/logging keys keeps fixed 3s/15s cadence
     legacy = {
         "workiq": {"bridge_url": "http://127.0.0.1:47910"},
         "polling": {"chat_poll_seconds": 3.0, "channel_poll_seconds": 15.0},
@@ -207,7 +250,8 @@ def test_wss_agent_validation_and_legacy_config_compatibility(tmp_path: Path) ->
     }
     parsed = AdapterConfig.from_dict(legacy)
     assert parsed.agents["soren"].transport == "stdio"
-    assert parsed.polling.adaptive_polling is True
+    assert parsed.agents["soren"].cwd == "."
+    assert parsed.polling.adaptive_polling is False
     assert parsed.polling.effective_idle_chat_poll_seconds() == 30.0
     assert parsed.logging.file_path is None
 
@@ -216,3 +260,53 @@ def test_wss_agent_validation_and_legacy_config_compatibility(tmp_path: Path) ->
     example = AdapterConfig.from_dict(json.loads(example_path.read_text(encoding="utf-8")))
     assert example.agents["soren"].transport == "stdio"
     assert example.agents["remote-agent"].transport == "wss"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permission checks")
+def test_token_file_posix_security_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    secret = "private-bearer-token-abc"
+    token_file = tmp_path / "acp-token"
+    token_file.write_text(secret + "\n", encoding="utf-8")
+
+    agent = AgentConfig(
+        id="remote",
+        display_name="Remote",
+        transport="wss",
+        url="wss://host.ts.net:8443/api/v1/acp",
+        token_file=str(token_file),
+        cwd="/srv/agent/workspace",
+    )
+
+    # Group/world readable permissions are rejected
+    token_file.chmod(0o644)
+    with pytest.raises(ValueError, match="permissions are too broad"):
+        agent.resolve_bearer_token()
+
+    token_file.chmod(0o640)
+    with pytest.raises(ValueError, match="permissions are too broad"):
+        agent.resolve_bearer_token()
+
+    # Symlink token files are rejected even if target is 0600
+    token_file.chmod(0o600)
+    link_path = tmp_path / "token-link"
+    link_path.symlink_to(token_file)
+    link_agent = AgentConfig(
+        id="remote-link",
+        display_name="Remote Link",
+        transport="wss",
+        url="wss://host.ts.net:8443/api/v1/acp",
+        token_file=str(link_path),
+        cwd="/srv/agent/workspace",
+    )
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        link_agent.resolve_bearer_token()
+
+    # Wrong owner UID is rejected
+    real_uid = os.getuid()
+    monkeypatch.setattr(os, "getuid", lambda: real_uid + 1)
+    with pytest.raises(ValueError, match="owned by the current user"):
+        agent.resolve_bearer_token()
+    monkeypatch.undo()
+
+    # 0600 owned regular file succeeds
+    assert agent.resolve_bearer_token() == secret

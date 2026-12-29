@@ -61,6 +61,8 @@ def test_cli_init_add_status_and_launchagent(tmp_path: Path) -> None:
     r_plist = runner.invoke(main, ["--config", str(cfg_path), "launchagent"])
     assert r_plist.exit_code == 0, r_plist.output
     assert "io.constellation.teams-workiq-adapter" in r_plist.output
+    assert "--log-file" in r_plist.output
+    assert "adapter.log" in r_plist.output
 
     r_rm_chat = runner.invoke(main, ["--config", str(cfg_path), "remove-chat", "19:demo@thread.v2"])
     assert r_rm_chat.exit_code == 0, r_rm_chat.output
@@ -90,10 +92,33 @@ def test_cli_add_remote_wss_agent_and_status(tmp_path: Path) -> None:
             "wss",
             "--url",
             "wss://agent-host.example.ts.net:8443/api/v1/acp",
+            "--cwd",
+            "/srv/agent/workspace",
         ],
     )
     assert r_bad.exit_code != 0
     assert "requires token_file, token_env, or token" in r_bad.output
+
+    # Default relative cwd "." on wss agent fails cleanly with ClickException
+    r_bad_cwd = runner.invoke(
+        main,
+        [
+            "--config",
+            str(cfg_path),
+            "add-agent",
+            "field-support",
+            "--name",
+            "Field Support",
+            "--transport",
+            "wss",
+            "--url",
+            "wss://agent-host.example.ts.net:8443/api/v1/acp",
+            "--token-env",
+            "RING_ACP_TOKEN",
+        ],
+    )
+    assert r_bad_cwd.exit_code != 0
+    assert "explicit absolute remote cwd" in r_bad_cwd.output
 
     r_ok = runner.invoke(
         main,
@@ -122,4 +147,10 @@ def test_cli_add_remote_wss_agent_and_status(tmp_path: Path) -> None:
     r_status = runner.invoke(main, ["--config", str(cfg_path), "status"])
     assert r_status.exit_code == 0, r_status.output
     assert "field-support (wss)" in r_status.output
-    assert "Polling: active=" in r_status.output
+    assert "Polling: fixed=" in r_status.output
+
+    # --tls-sha256 help clarifies served leaf pin vs --ca-cert
+    r_help = runner.invoke(main, ["add-agent", "--help"])
+    assert r_help.exit_code == 0
+    assert "leaf" in r_help.output.lower()
+    assert "--ca-cert" in r_help.output

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -12,19 +13,48 @@ from pathlib import Path
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
+PACKAGE_LOGGER_NAME = "amplifier_acp_teams_workiq"
+_NOISY_SECRET_LOGGERS = ("websockets", "websockets.client")
+
+
+def _ensure_private_parent_dir(parent: Path) -> None:
+    """Create missing parent directories with 0700 without chmodding pre-existing ones."""
+    if parent.exists():
+        return
+    missing: list[Path] = []
+    cur = parent
+    while not cur.exists():
+        missing.append(cur)
+        next_parent = cur.parent
+        if next_parent == cur:
+            break
+        cur = next_parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(directory, 0o700)
+            except OSError:
+                pass
 
 
 class _PrivateRotatingFileHandler(RotatingFileHandler):
-    """RotatingFileHandler that keeps newly created and rotated log files 0600 on POSIX."""
+    """RotatingFileHandler that creates and rotates log files directly with 0600 on POSIX."""
 
     def _open(self):  # type: ignore[override]
-        stream = super()._open()
         if os.name == "posix":
+            flags = os.O_WRONLY | os.O_CREAT
+            if "a" in self.mode:
+                flags |= os.O_APPEND
+            elif "w" in self.mode:
+                flags |= os.O_TRUNC
+            fd = os.open(self.baseFilename, flags, 0o600)
             try:
-                os.chmod(self.baseFilename, 0o600)
+                os.fchmod(fd, 0o600)
             except OSError:
                 pass
-        return stream
+            return os.fdopen(fd, self.mode, encoding=self.encoding, errors=self.errors)
+        return super()._open()
 
 
 def configure_logging(
@@ -33,17 +63,38 @@ def configure_logging(
     log_file: str | Path | None = None,
     max_bytes: int = 5 * 1024 * 1024,
     backup_count: int = 3,
-    include_stderr: bool = True,
+    include_stderr: bool | None = None,
     logger_name: str | None = None,
 ) -> logging.Logger:
     """Configure console and optional bounded rotating file logging.
 
     Safe to call multiple times: replaces handlers managed by this helper without
     leaking file descriptors or duplicating log lines.
+
+    To prevent third-party libraries (notably ``websockets.client``) from logging
+    ``Authorization: Bearer`` headers at DEBUG level, the root logger stays at
+    ``INFO`` even when ``verbose=True``; DEBUG is enabled only on the
+    ``amplifier_acp_teams_workiq`` package logger (or an explicit ``logger_name``),
+    and ``websockets`` / ``websockets.client`` are pinned to ``INFO``.
+
+    When ``log_file`` is configured and ``include_stderr`` is ``None`` (the default),
+    stderr output is disabled automatically if stderr is not a TTY (e.g. LaunchAgent
+    or systemd) so service stderr files stay bounded.
     """
-    level = logging.DEBUG if verbose else logging.INFO
+    handler_level = logging.DEBUG if verbose else logging.INFO
     target = logging.getLogger(logger_name)
-    target.setLevel(level)
+
+    if logger_name is None:
+        # Keep root at INFO so third-party libraries never emit DEBUG wire dumps.
+        target.setLevel(logging.INFO)
+        logging.getLogger(PACKAGE_LOGGER_NAME).setLevel(handler_level)
+    else:
+        target.setLevel(handler_level)
+
+    # Explicitly clamp websockets loggers so bearer headers are never logged at DEBUG.
+    for third_party in _NOISY_SECRET_LOGGERS:
+        if logger_name != third_party:
+            logging.getLogger(third_party).setLevel(logging.INFO)
 
     # Remove previously attached handlers created by configure_logging.
     for existing in list(target.handlers):
@@ -54,30 +105,38 @@ def configure_logging(
             except Exception:
                 pass
 
+    if include_stderr is None:
+        if log_file is not None:
+            isatty = getattr(sys.stderr, "isatty", None)
+            effective_include_stderr = bool(isatty()) if callable(isatty) else False
+        else:
+            effective_include_stderr = True
+    else:
+        effective_include_stderr = include_stderr
+
     formatter = logging.Formatter(fmt=LOG_FORMAT, datefmt=LOG_DATEFMT)
 
-    if include_stderr:
+    if effective_include_stderr:
         stream_handler = logging.StreamHandler()
-        stream_handler.setLevel(level)
+        stream_handler.setLevel(handler_level)
         stream_handler.setFormatter(formatter)
         stream_handler._teams_workiq_managed = True  # type: ignore[attr-defined]
         target.addHandler(stream_handler)
 
     if log_file is not None:
+        if max_bytes < 1024:
+            raise ValueError("logging.max_bytes must be >= 1024")
+        if backup_count < 1:
+            raise ValueError("logging.backup_count must be >= 1 (0 disables rotation)")
         path = Path(log_file).expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if os.name == "posix":
-            try:
-                os.chmod(path.parent, 0o700)
-            except OSError:
-                pass
+        _ensure_private_parent_dir(path.parent)
         file_handler = _PrivateRotatingFileHandler(
             path,
             maxBytes=max_bytes,
             backupCount=backup_count,
             encoding="utf-8",
         )
-        file_handler.setLevel(level)
+        file_handler.setLevel(handler_level)
         file_handler.setFormatter(formatter)
         file_handler._teams_workiq_managed = True  # type: ignore[attr-defined]
         target.addHandler(file_handler)

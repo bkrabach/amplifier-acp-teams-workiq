@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import itertools
 import json
+import logging
 import os
 import re
 import ssl
@@ -60,16 +61,26 @@ def _sanitize_error(message: str, secret: str | None = None) -> str:
 
 
 def verify_tls_sha256(der_cert: bytes | None, expected_sha256: str) -> str:
-    """Verify a peer TLS leaf certificate's DER SHA-256 digest against an expected pin."""
+    """Verify a peer TLS served leaf certificate's DER SHA-256 digest against an expected pin."""
     if not der_cert:
         raise AcpTlsError("Remote ACP server did not present a TLS peer certificate")
     expected = normalize_tls_sha256(expected_sha256)
     actual = hashlib.sha256(der_cert).hexdigest()
     if not hmac.compare_digest(actual, expected):
         raise AcpTlsError(
-            f"Remote ACP TLS certificate fingerprint mismatch: expected {expected}, got {actual}"
+            "Remote ACP TLS served leaf certificate SHA-256 fingerprint mismatch: "
+            f"expected {expected}, got {actual} "
+            "(leaf pins rotate on certificate renewal or address changes; "
+            "prefer ca_cert from /welcome/root.crt for managed AgentInstance hosts)"
         )
     return actual
+
+
+class _NoRedirectConnect(ws_connect):
+    """websockets connect subclass that refuses all HTTP 3xx redirects."""
+
+    def process_redirect(self, exc: Exception) -> Exception | str:
+        return exc
 
 
 def build_wss_ssl_context(agent: AgentConfig) -> ssl.SSLContext:
@@ -279,18 +290,24 @@ class AcpClient:
         ssl_ctx = build_wss_ssl_context(self.agent)
         expected_sha256 = self.agent.normalized_tls_sha256()
         conn_cls = _make_pinned_connection_class(expected_sha256) if expected_sha256 else None
+        # Ensure websockets.client never dumps Authorization headers at DEBUG level.
+        ws_logger = logging.getLogger("websockets.client")
+        if ws_logger.getEffectiveLevel() < logging.INFO:
+            ws_logger.setLevel(logging.INFO)
 
         try:
-            self._ws = await ws_connect(
+            self._ws = await _NoRedirectConnect(
                 url,
                 additional_headers={"Authorization": f"Bearer {token}"},
                 ssl=ssl_ctx,
+                proxy=None,
                 compression=None,
                 open_timeout=30.0,
                 ping_interval=20.0,
                 ping_timeout=20.0,
                 close_timeout=5.0,
                 max_size=self.max_frame_bytes,
+                logger=ws_logger,
                 create_connection=conn_cls,
             )
         except AcpTlsError:
@@ -301,6 +318,10 @@ class AcpClient:
                 raise AcpAuthError(
                     f"Remote ACP endpoint rejected connection with HTTP {status}; "
                     "check bearer token and 'acp' scope"
+                ) from None
+            if 300 <= status < 400:
+                raise AcpTransportError(
+                    f"Remote ACP endpoint returned HTTP {status} redirect; redirects are not followed"
                 ) from None
             raise AcpTransportError(
                 f"Remote ACP endpoint rejected WebSocket upgrade with HTTP {status}"
@@ -409,9 +430,12 @@ class AcpClient:
     async def _read_wss(self) -> None:
         ws = self._ws
         assert ws is not None
+        protocol_error = False
+        cancelled = False
         try:
             async for frame in ws:
                 if isinstance(frame, (bytes, bytearray)):
+                    protocol_error = True
                     self._fail_pending(
                         AcpError(
                             f"Agent sent a binary frame; {REMOTE_TRANSPORT_PROFILE} requires JSON text"
@@ -424,11 +448,13 @@ class AcpClient:
                 try:
                     msg = json.loads(text)
                 except json.JSONDecodeError:
+                    protocol_error = True
                     self._fail_pending(AcpError("Agent sent invalid JSON over ACP WebSocket"))
                     break
                 if isinstance(msg, dict):
                     await self._dispatch_message(msg)
         except asyncio.CancelledError:
+            cancelled = True
             raise
         except ConnectionClosed as exc:
             code = exc.rcvd.code if exc.rcvd else None
@@ -442,6 +468,19 @@ class AcpClient:
                 AcpTransportError(f"ACP WebSocket read error: {_sanitize_error(str(exc))}")
             )
         finally:
+            if self._ws is ws:
+                self._ws = None
+            if not cancelled:
+                try:
+                    if protocol_error:
+                        await asyncio.wait_for(
+                            ws.close(code=1003, reason="invalid ACP frame"),
+                            timeout=2.0,
+                        )
+                    else:
+                        await asyncio.wait_for(ws.close(), timeout=2.0)
+                except Exception:
+                    pass
             self._fail_pending(AcpTransportError("ACP WebSocket transport closed before response"))
 
     async def _dispatch_message(self, msg: dict[str, Any]) -> None:
@@ -489,7 +528,7 @@ class AcpClient:
             raise AcpTransportError("ACP transport is closed")
         if self.agent.transport == "wss":
             ws = self._ws
-            if ws is None:
+            if ws is None or (self._reader_task is not None and self._reader_task.done()):
                 raise AcpTransportError("ACP WebSocket is not connected")
             text = json.dumps(payload, ensure_ascii=False)
             if len(text.encode("utf-8")) > self.max_frame_bytes:

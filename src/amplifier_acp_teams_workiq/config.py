@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat as stat_mod
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -17,11 +18,20 @@ VALID_WORKING_INDICATORS = ("both", "message", "reaction", "none")
 VALID_TRANSPORTS = ("stdio", "wss")
 AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 TLS_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_WINDOWS_ABS_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/])")
 MAX_TOKEN_FILE_BYTES = 8192
 
 
+def _is_absolute_remote_cwd(cwd: str) -> bool:
+    """Return True if ``cwd`` is an explicit POSIX or Windows absolute path."""
+    cleaned = cwd.strip()
+    if not cleaned:
+        return False
+    return cleaned.startswith("/") or bool(_WINDOWS_ABS_RE.match(cleaned))
+
+
 def normalize_tls_sha256(value: str) -> str:
-    """Normalize a SHA-256 certificate fingerprint to 64 lowercase hex characters."""
+    """Normalize a served leaf certificate SHA-256 fingerprint to 64 lowercase hex chars."""
     cleaned = value.strip().lower()
     if cleaned.startswith("sha256:"):
         cleaned = cleaned[len("sha256:") :]
@@ -37,10 +47,11 @@ def normalize_tls_sha256(value: str) -> str:
 def normalize_acp_wss_url(raw_url: str) -> str:
     """Validate and normalize an agent-instance.wss/1 remote ACP endpoint URL.
 
-    Matches Constellation ``agent-instance`` rules:
+    Matches Constellation ``agent-instance`` (``acp.rs``) rules:
     - Only ``https://`` or ``wss://`` schemes are accepted (encrypted transport required).
     - Credentials in URL userinfo and query parameters are rejected.
-    - ``https`` is upgraded to ``wss`` and ``/api/v1/acp`` is appended when absent.
+    - ``https`` is upgraded to ``wss``, trailing ``/`` is stripped, and any path not
+      ending with ``/api/v1/acp`` is normalized to ``/api/v1/acp``.
     """
     raw = raw_url.strip()
     if not raw:
@@ -56,11 +67,9 @@ def normalize_acp_wss_url(raw_url: str) -> str:
     if parsed.query:
         raise ValueError("Remote ACP url must not contain query parameters; pass credentials via headers")
 
-    path = parsed.path or ""
-    if not path or path == "/":
+    path = (parsed.path or "").rstrip("/")
+    if not path.endswith("/api/v1/acp"):
         path = "/api/v1/acp"
-    elif not path.endswith("/api/v1/acp"):
-        path = f"{path.rstrip('/')}/api/v1/acp"
 
     return urlunsplit(("wss", parsed.netloc, path, "", ""))
 
@@ -107,7 +116,7 @@ class PollingConfig:
     channel_poll_seconds: float = 15.0
     top_chats: int = 25
     max_backoff_seconds: float = 60.0
-    adaptive_polling: bool = True
+    adaptive_polling: bool = False
     idle_chat_poll_seconds: float | None = None
     idle_channel_poll_seconds: float | None = None
     idle_after_polls: int = 10
@@ -160,20 +169,57 @@ class LoggingConfig:
     def validate(self) -> None:
         if self.max_bytes < 1024:
             raise ValueError("logging.max_bytes must be >= 1024")
-        if self.backup_count < 0:
-            raise ValueError("logging.backup_count must be >= 0")
+        if self.backup_count < 1:
+            raise ValueError("logging.backup_count must be >= 1 (0 disables rotation)")
         if self.error_summary_interval_seconds < 0:
             raise ValueError("logging.error_summary_interval_seconds must be >= 0")
 
 
+def _check_private_token_stat(st: os.stat_result, path: Path) -> None:
+    if not stat_mod.S_ISREG(st.st_mode):
+        raise ValueError(f"ACP token file is not a regular file: {path}")
+    if os.name == "posix":
+        if st.st_uid != os.getuid():
+            raise ValueError(f"ACP token file must be owned by the current user: {path}")
+        if (st.st_mode & 0o077) != 0:
+            raise ValueError(
+                f"ACP token file permissions are too broad ({oct(st.st_mode & 0o777)}); "
+                f"run `chmod 600 {path}`"
+            )
+
+
 def _read_private_token_file(path: Path) -> str:
-    """Read an ACP bearer token from a small regular file without leaking contents on error."""
-    if not path.is_file():
-        raise ValueError(f"ACP token file does not exist or is not a regular file: {path}")
-    stat = path.stat()
-    if stat.st_size > MAX_TOKEN_FILE_BYTES:
+    """Read an ACP bearer token from a private regular file without leaking contents on error."""
+    try:
+        lstat = os.lstat(path)
+    except FileNotFoundError:
+        raise ValueError(f"ACP token file does not exist: {path}") from None
+    except OSError as exc:
+        raise ValueError(f"Could not stat ACP token file {path}: {exc}") from None
+
+    if stat_mod.S_ISLNK(lstat.st_mode):
+        raise ValueError(f"ACP token file must not be a symlink: {path}")
+    _check_private_token_stat(lstat, path)
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"Could not open ACP token file {path}: {exc}") from None
+    try:
+        fstat = os.fstat(fd)
+        _check_private_token_stat(fstat, path)
+        if fstat.st_size > MAX_TOKEN_FILE_BYTES:
+            raise ValueError(f"ACP token file exceeds {MAX_TOKEN_FILE_BYTES} bytes: {path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = -1
+            raw = handle.read(MAX_TOKEN_FILE_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if len(raw.encode("utf-8")) > MAX_TOKEN_FILE_BYTES:
         raise ValueError(f"ACP token file exceeds {MAX_TOKEN_FILE_BYTES} bytes: {path}")
-    raw = path.read_text(encoding="utf-8")
     token = raw.strip()
     if not token or any(ch.isspace() for ch in token):
         raise ValueError(f"ACP token file is empty or contains whitespace: {path}")
@@ -278,6 +324,11 @@ class AgentConfig:
             if not has_auth:
                 raise ValueError(
                     f"Agent {self.id!r} with transport='wss' requires token_file, token_env, or token"
+                )
+            if not _is_absolute_remote_cwd(self.cwd):
+                raise ValueError(
+                    f"Agent {self.id!r} with transport='wss' requires an explicit absolute remote cwd "
+                    f"(got {self.cwd!r})"
                 )
             if self.tls_sha256:
                 self.normalized_tls_sha256()

@@ -17,17 +17,28 @@ def build_launchagent_plist(
     executable: str | Path | None = None,
     config_path: str | Path,
     log_dir: str | Path,
+    log_file: str | Path | None = None,
     label: str = DEFAULT_LABEL,
 ) -> dict[str, Any]:
-    """Build a macOS LaunchAgent plist dictionary."""
+    """Build a macOS LaunchAgent plist dictionary wired for bounded rotating logs."""
     exe = str(executable or shutil.which("teams-workiq") or sys.executable)
     cfg = str(Path(config_path).expanduser().resolve())
     logs = Path(log_dir).expanduser().resolve()
+    rotating_log = str(Path(log_file).expanduser().resolve() if log_file else (logs / "adapter.log"))
 
     if Path(exe).name.startswith("python"):
-        program_args = [exe, "-m", "amplifier_acp_teams_workiq.cli", "--config", cfg, "run"]
+        program_args = [
+            exe,
+            "-m",
+            "amplifier_acp_teams_workiq.cli",
+            "--config",
+            cfg,
+            "run",
+            "--log-file",
+            rotating_log,
+        ]
     else:
-        program_args = [exe, "--config", cfg, "run"]
+        program_args = [exe, "--config", cfg, "run", "--log-file", rotating_log]
 
     return {
         "Label": label,

@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import io
+import logging
 import os
+import sys
 from pathlib import Path
 
-from amplifier_acp_teams_workiq.logging_utils import ErrorDeduplicator, configure_logging
+import pytest
+
+from amplifier_acp_teams_workiq.logging_utils import (
+    PACKAGE_LOGGER_NAME,
+    ErrorDeduplicator,
+    configure_logging,
+)
 
 
 def test_configure_logging_rotates_and_bounds_disk_usage(tmp_path: Path) -> None:
@@ -47,6 +56,86 @@ def test_configure_logging_rotates_and_bounds_disk_usage(tmp_path: Path) -> None
         for h in list(log.handlers):
             log.removeHandler(h)
             h.close()
+
+
+def test_configure_logging_preserves_existing_parent_mode_and_disables_non_tty_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    existing_dir = tmp_path / "shared-logs"
+    existing_dir.mkdir(mode=0o755)
+    if os.name == "posix":
+        existing_dir.chmod(0o755)
+    log_path = existing_dir / "adapter.log"
+
+    class _NonTtyStderr(io.StringIO):
+        def isatty(self) -> bool:
+            return False
+
+    class _TtyStderr(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    logger_name = "test_non_tty_teams_workiq"
+    monkeypatch.setattr(sys, "stderr", _NonTtyStderr())
+    log = configure_logging(
+        verbose=False,
+        log_file=log_path,
+        max_bytes=2048,
+        backup_count=1,
+        logger_name=logger_name,
+    )
+    try:
+        # Non-TTY stderr with log_file -> file handler only (no duplicate stderr writes)
+        assert len(log.handlers) == 1
+        assert isinstance(log.handlers[0], logging.FileHandler)
+        if os.name == "posix":
+            # Existing parent directory must NOT be chmodded to 0700!
+            assert (existing_dir.stat().st_mode & 0o777) == 0o755
+            assert (log_path.stat().st_mode & 0o777) == 0o600
+
+        # Interactive TTY stderr with log_file -> both stderr and file handlers attach
+        monkeypatch.setattr(sys, "stderr", _TtyStderr())
+        configure_logging(
+            verbose=False,
+            log_file=log_path,
+            max_bytes=2048,
+            backup_count=1,
+            logger_name=logger_name,
+        )
+        assert len(log.handlers) == 2
+
+        # backup_count=0 is rejected
+        with pytest.raises(ValueError, match="backup_count must be >= 1"):
+            configure_logging(
+                log_file=log_path,
+                max_bytes=2048,
+                backup_count=0,
+                logger_name=logger_name,
+            )
+    finally:
+        for h in list(log.handlers):
+            log.removeHandler(h)
+            h.close()
+
+
+def test_configure_logging_verbose_pins_root_and_websockets_to_info() -> None:
+    root = logging.getLogger()
+    old_root_level = root.level
+    old_pkg_level = logging.getLogger(PACKAGE_LOGGER_NAME).level
+    try:
+        logging.getLogger("websockets.client").setLevel(logging.DEBUG)
+        configure_logging(verbose=True, include_stderr=False)
+        assert root.level == logging.INFO
+        assert logging.getLogger(PACKAGE_LOGGER_NAME).level == logging.DEBUG
+        assert logging.getLogger("websockets").level == logging.INFO
+        assert logging.getLogger("websockets.client").level == logging.INFO
+    finally:
+        for h in list(root.handlers):
+            if getattr(h, "_teams_workiq_managed", False):
+                root.removeHandler(h)
+                h.close()
+        root.setLevel(old_root_level)
+        logging.getLogger(PACKAGE_LOGGER_NAME).setLevel(old_pkg_level)
 
 
 def test_error_deduplicator_suppresses_repeats_and_emits_summaries() -> None:

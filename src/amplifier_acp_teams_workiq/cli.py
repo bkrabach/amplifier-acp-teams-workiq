@@ -120,13 +120,30 @@ def init(
     help="Private ACP bearer token file path (stdio --token-file or wss Authorization).",
 )
 @click.option("--token-env", default=None, help="Environment variable holding bearer token (wss).")
-@click.option("--ca-cert", default=None, help="Optional PEM CA/cert file for WSS TLS trust.")
+@click.option(
+    "--ca-cert",
+    default=None,
+    help=(
+        "PEM root CA cert file for WSS TLS trust "
+        "(recommended for managed AgentInstance hosts, e.g. /welcome/root.crt)."
+    ),
+)
 @click.option(
     "--tls-sha256",
     default=None,
-    help="Optional server leaf certificate SHA-256 fingerprint pin (wss).",
+    help=(
+        "Pin the served leaf certificate SHA-256 fingerprint "
+        "(wss; rotates on cert renewal/address change; prefer --ca-cert)."
+    ),
 )
-@click.option("--cwd", default=".", help="Working directory passed to ACP session/new.")
+@click.option(
+    "--cwd",
+    default=".",
+    help=(
+        "Working directory passed to ACP session/new "
+        "(must be an explicit absolute remote path for --transport=wss)."
+    ),
+)
 @click.option(
     "--reply-prefix",
     default="**[{display_name} · AI]**\n\n",
@@ -529,6 +546,7 @@ def launchagent(ctx: click.Context, do_install: bool, label: str) -> None:
     plist_data = build_launchagent_plist(
         config_path=cfg_path,
         log_dir=config.resolved_state_dir(),
+        log_file=config.logging.resolved_file_path(),
         label=label,
     )
     if do_install:

@@ -6,8 +6,8 @@ Connects any Constellation ACP agent directly into Microsoft Teams chats and cha
 
 ## How it works
 
-1. **Adaptive adapter-side sync (agents never poll):** A single Graph query (`/me/chats?$expand=lastMessagePreview&$orderby=lastMessagePreview/createdDateTime desc`) watches active chats every ~3s (channels on a 15s cadence), honoring `429 Retry-After`. During quiet periods, adaptive polling smoothly backs off (default up to 30s for chats / 90s for channels) to cut idle Graph traffic 5–10× and snaps immediately back to active cadence the moment any message arrives.
-2. **Local stdio & remote WSS (`agent-instance.wss/1`) Constellation agents:** Each configured agent can attach over local `stdio` (`transport: "stdio"`, default) or connect directly to a remote Constellation `agent-instance` over encrypted WebSocket (`transport: "wss"`, `url: "wss://<host>/api/v1/acp"`, `Authorization: Bearer <token>` from `token_file` / `token_env`, plus optional `ca_cert` or pre-upgrade `tls_sha256` leaf certificate pinning).
+1. **Adapter-side sync with opt-in adaptive polling (agents never poll):** A single Graph query (`/me/chats?$expand=lastMessagePreview&$orderby=lastMessagePreview/createdDateTime desc`) watches active chats every ~3s (channels on a 15s cadence), honoring `429 Retry-After`. Setting `polling.adaptive_polling: true` smoothly backs off idle chats and channels independently (default up to 30s for chats / 90s for channels) to cut idle Graph traffic 5–10× and snaps each surface immediately back to active cadence when a message arrives.
+2. **Local stdio & remote WSS (`agent-instance.wss/1`) Constellation agents:** Each configured agent can attach over local `stdio` (`transport: "stdio"`, default) or connect directly to a remote Constellation `agent-instance` over encrypted WebSocket (`transport: "wss"`, `url: "wss://<host>/api/v1/acp"`, explicit absolute remote `cwd`, `Authorization: Bearer <token>` from `0600` `token_file` or `token_env`). For managed `agent-instance` hosts, prefer `ca_cert` (from `/welcome/root.crt`) so trust survives certificate renewals; `tls_sha256` pins the **served leaf certificate's** SHA-256 fingerprint (checked pre-upgrade before sending credentials, and rotates on certificate renewal or host address changes). Remote WSS connections never follow HTTP 3xx redirects and bypass system proxies.
 3. **Per-chat configurable triggers & multi-agent routing:**
    - `trigger: "all"` — dedicated chat mode: every new human message wakes `default_agent` (and still lets you address another allowed `@AgentName` explicitly).
    - `trigger: "prefix"` — shared chat mode: only messages prefixed with `@AgentName`, `AgentName:`, or `!agent` wake the matched agent.
@@ -51,8 +51,8 @@ uv run teams-workiq launchagent --install
 # Load and start
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/io.constellation.teams-workiq-adapter.plist
 
-# Tail live logs
-tail -f "$HOME/Library/Application Support/AmplifierTeamsWorkIQ/adapter.stderr.log"
+# Tail bounded rotating adapter logs (LaunchAgent writes to adapter.log; adapter.stderr.log captures fatal startup errors only)
+tail -f "$HOME/Library/Application Support/AmplifierTeamsWorkIQ/adapter.log"
 
 # Restart after config changes
 launchctl kickstart -k "gui/$(id -u)/io.constellation.teams-workiq-adapter"
