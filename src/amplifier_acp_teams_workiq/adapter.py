@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import shutil
+import subprocess
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from amplifier_acp_teams_workiq.acp_client import (
@@ -27,14 +33,37 @@ from amplifier_acp_teams_workiq.store import StateStore
 from amplifier_acp_teams_workiq.workiq_client import (
     ChatSummary,
     RateLimitError,
+    WorkIQAuthError,
     WorkIQClient,
     WorkIQError,
 )
 
 logger = logging.getLogger("amplifier_acp_teams_workiq")
 
+AUTH_NOTIFY_INTERVAL_SECONDS = 3600.0
+
 StatusCallback = Callable[[str], None]
+AuthAlertCallback = Callable[[WorkIQAuthError], None]
 TurnRunner = Callable[..., Awaitable[AcpTurnResult]]
+
+
+def _send_macos_auth_notification(remedy: str) -> None:
+    """Emit a single non-blocking macOS notification when WorkIQ needs re-auth."""
+    if sys.platform != "darwin":
+        return
+    osascript = shutil.which("osascript")
+    if not osascript:
+        return
+    safe_body = " ".join(remedy.split())[:200].replace("\\", "\\\\").replace('"', '\\"')
+    script = (
+        f'display notification "{safe_body}" '
+        'with title "WorkIQ re-authentication required" '
+        'subtitle "Teams WorkIQ adapter paused"'
+    )
+    try:
+        subprocess.run([osascript, "-e", script], capture_output=True, timeout=5)
+    except Exception:
+        pass
 
 
 async def _default_turn_runner(
@@ -264,6 +293,7 @@ class TeamsWorkIQAdapter:
         workiq: WorkIQClient | None = None,
         store: StateStore | None = None,
         turn_runner: TurnRunner | None = None,
+        on_auth_required: AuthAlertCallback | None = None,
         dry_run: bool = False,
     ) -> None:
         self.config = config
@@ -272,11 +302,62 @@ class TeamsWorkIQAdapter:
         self._owns_store = store is None
         self.store = store or StateStore(config.db_path())
         self.turn_runner = turn_runner or _default_turn_runner
+        self._on_auth_required = on_auth_required
         self.dry_run = dry_run
         self.my_user_id: str | None = None
         self.my_display_name: str = ""
         self._conv_locks: dict[str, asyncio.Lock] = {}
         self._last_channel_poll: float = 0.0
+        self._auth_failed: bool = False
+        self._last_auth_alert_at: float = 0.0
+
+    def _auth_status_path(self) -> Path:
+        return self.config.resolved_state_dir() / "workiq-auth-status.json"
+
+    def _record_auth_required(self, exc: WorkIQAuthError) -> None:
+        now = time.monotonic()
+        should_notify = (not self._auth_failed) or (
+            (now - self._last_auth_alert_at) >= AUTH_NOTIFY_INTERVAL_SECONDS
+        )
+        self._auth_failed = True
+        status_path = self._auth_status_path()
+        try:
+            status_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(
+                {
+                    "auth_required": True,
+                    "error": str(exc)[:400],
+                    "remedy": exc.remedy,
+                    "updated_at": round(time.time(), 3),
+                },
+                indent=2,
+            ) + "\n"
+            tmp = status_path.with_suffix(".tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(tmp, 0o600)
+            os.replace(tmp, status_path)
+        except Exception as write_exc:
+            logger.debug("Could not write WorkIQ auth status file (%s)", write_exc)
+
+        if should_notify:
+            self._last_auth_alert_at = now
+            logger.error("WorkIQ re-authentication required: %s | %s", exc, exc.remedy)
+            if self._on_auth_required is not None:
+                self._on_auth_required(exc)
+            elif not self.dry_run:
+                _send_macos_auth_notification(exc.remedy)
+
+    def _clear_auth_required(self) -> None:
+        if not self._auth_failed:
+            return
+        self._auth_failed = False
+        self._last_auth_alert_at = 0.0
+        logger.info("WorkIQ authentication recovered; Teams polling resumed normally.")
+        try:
+            self._auth_status_path().unlink(missing_ok=True)
+        except Exception:
+            pass
 
     def _lock_for(self, conversation_key: str) -> asyncio.Lock:
         lock = self._conv_locks.get(conversation_key)
@@ -323,7 +404,10 @@ class TeamsWorkIQAdapter:
         """Continuously watch Teams with fast single-query polling and 429 backoff."""
         stop = stop_event or asyncio.Event()
         backoff = self.config.polling.chat_poll_seconds
-        await self.ensure_identity()
+        try:
+            await self.ensure_identity()
+        except WorkIQAuthError as exc:
+            self._record_auth_required(exc)
         logger.info(
             "Teams WorkIQ adapter started (%d chat rules, %d channel rules, poll=%.1fs)",
             len(self.config.chat_rules()),
@@ -335,6 +419,7 @@ class TeamsWorkIQAdapter:
             delay = self.config.polling.chat_poll_seconds
             try:
                 stats = await self.poll_once()
+                self._clear_auth_required()
                 backoff = self.config.polling.chat_poll_seconds
                 if stats.turns_dispatched:
                     logger.info(
@@ -344,6 +429,10 @@ class TeamsWorkIQAdapter:
                         stats.replies_sent,
                         stats.passed,
                     )
+            except WorkIQAuthError as exc:
+                self._record_auth_required(exc)
+                delay = self.config.polling.max_backoff_seconds
+                backoff = delay
             except RateLimitError as exc:
                 delay = min(max(exc.retry_after, backoff), self.config.polling.max_backoff_seconds)
                 backoff = min(delay * 1.5, self.config.polling.max_backoff_seconds)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -14,6 +15,20 @@ from typing import Any, Self
 
 from amplifier_acp_teams_workiq.config import WorkIQConfig
 
+DEFAULT_WORKIQ_REAUTH_REMEDY = (
+    "Run `workiq auth login` in your work browser profile "
+    "(use Edge/Safari with Platform SSO if Token Protection 530084 appears), then retry."
+)
+
+_AUTH_ERROR_RE = re.compile(
+    r"(?:\bAADSTS\d+\b|\b530084\b|\bInvalidAuthenticationToken\b|"
+    r"\binteraction_required\b|\blogin_required\b|\bconsent_required\b|"
+    r"\binvalid_grant\b|\bworkiq\s+auth\s+login\b|"
+    r"\bre-?auth(?:enticat\w*)?\b|\bauthentication\s+(?:required|failed|expired)\b|"
+    r"\btoken\s+(?:expired|invalid|protection)\b|\baccept[\s_-]eula\b)",
+    re.IGNORECASE,
+)
+
 
 class WorkIQError(RuntimeError):
     """Raised when a WorkIQ MCP or Graph operation fails."""
@@ -21,6 +36,20 @@ class WorkIQError(RuntimeError):
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class WorkIQAuthError(WorkIQError):
+    """Raised when WorkIQ requires interactive re-authentication that cannot complete automatically."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = 401,
+        remedy: str = DEFAULT_WORKIQ_REAUTH_REMEDY,
+    ) -> None:
+        super().__init__(message, status_code=status_code)
+        self.remedy = remedy
 
 
 class RateLimitError(WorkIQError):
@@ -98,6 +127,8 @@ def _parse_mcp_payload(result: dict[str, Any]) -> Any:
     """Extract structured payload from an MCP tools/call result."""
     if result.get("isError"):
         detail = _extract_error_text(result)
+        if _AUTH_ERROR_RE.search(detail):
+            raise WorkIQAuthError(f"WorkIQ re-authentication required: {detail}")
         raise WorkIQError(f"WorkIQ tool returned error: {detail}")
 
     structured = result.get("structuredContent")
@@ -141,6 +172,9 @@ def _unwrap_entry(entry: dict[str, Any]) -> Any:
         raise RateLimitError(
             "Microsoft Graph rate-limited request (429)", retry_after=retry_after
         )
+    if status == 401:
+        err = entry.get("error")
+        raise WorkIQAuthError(f"Graph HTTP 401: {json.dumps(err)[:400]}", status_code=401)
     if status >= 400:
         err = entry.get("error")
         raise WorkIQError(f"Graph HTTP {status}: {json.dumps(err)[:400]}", status_code=status)
@@ -264,7 +298,15 @@ class WorkIQClient:
             )
         envelope = resp.json()
         if envelope.get("error"):
-            raise WorkIQError(f"MCP RPC error: {envelope['error']}")
+            err = envelope["error"]
+            if isinstance(err, dict):
+                err_code = err.get("code")
+                err_msg = str(err.get("message") or err)
+                err_data = err.get("data") if isinstance(err.get("data"), dict) else {}
+                if err_code == -32002 or err_data.get("auth_required") or _AUTH_ERROR_RE.search(err_msg):
+                    remedy = str(err_data.get("remedy") or DEFAULT_WORKIQ_REAUTH_REMEDY)
+                    raise WorkIQAuthError(f"WorkIQ authentication error: {err_msg}", remedy=remedy)
+            raise WorkIQError(f"MCP RPC error: {err}")
         result = envelope.get("result")
         if not isinstance(result, dict):
             raise WorkIQError(f"Unexpected MCP response shape for {name}")

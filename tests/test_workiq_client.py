@@ -10,6 +10,7 @@ from amplifier_acp_teams_workiq.config import WorkIQConfig
 from amplifier_acp_teams_workiq.workiq_client import (
     HttpResponse,
     RateLimitError,
+    WorkIQAuthError,
     WorkIQClient,
     WorkIQError,
 )
@@ -217,3 +218,48 @@ async def test_single_object_envelope_update_and_reactions() -> None:
     assert calls[1]["arguments"]["entityUrl"].endswith("/messages/msg-555")
     assert calls[2]["arguments"]["actionUrl"].endswith("/messages/msg-1/setReaction")
     assert calls[3]["arguments"]["actionUrl"].endswith("/messages/msg-1/unsetReaction")
+
+
+@pytest.mark.asyncio
+async def test_auth_required_rpc_and_401_raise_workiq_auth_error() -> None:
+    responses = [
+        _json_response(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {
+                    "code": -32002,
+                    "message": "WorkIQ re-authentication required: AADSTS530084",
+                    "data": {
+                        "auth_required": True,
+                        "remedy": "Run workiq auth login --account user@microsoft.com",
+                    },
+                },
+            }
+        ),
+        _json_response(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "isError": False,
+                    "structuredContent": {
+                        "results": [{"statusCode": 401, "error": {"code": "InvalidAuthenticationToken"}}]
+                    },
+                },
+            }
+        ),
+    ]
+
+    async def transport(
+        method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float
+    ) -> HttpResponse:
+        return responses.pop(0)
+
+    client = WorkIQClient(WorkIQConfig(), transport=transport, bearer_token="tok")
+    with pytest.raises(WorkIQAuthError) as exc_info:
+        await client.get_me()
+    assert "user@microsoft.com" in exc_info.value.remedy
+
+    with pytest.raises(WorkIQAuthError, match="Graph HTTP 401"):
+        await client.get_me()

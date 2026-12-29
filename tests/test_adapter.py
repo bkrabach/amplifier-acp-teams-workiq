@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -9,9 +11,14 @@ import pytest
 
 from amplifier_acp_teams_workiq.acp_client import AcpTurnResult
 from amplifier_acp_teams_workiq.adapter import TeamsWorkIQAdapter
-from amplifier_acp_teams_workiq.config import AdapterConfig, AgentConfig, ChatRuleConfig
+from amplifier_acp_teams_workiq.config import (
+    AdapterConfig,
+    AgentConfig,
+    ChatRuleConfig,
+    PollingConfig,
+)
 from amplifier_acp_teams_workiq.store import StateStore
-from amplifier_acp_teams_workiq.workiq_client import ChatSummary
+from amplifier_acp_teams_workiq.workiq_client import ChatSummary, WorkIQAuthError
 
 
 class FakeWorkIQ:
@@ -269,5 +276,67 @@ async def test_baseline_routing_echo_firewall_and_session_continuity(tmp_path: P
         assert s6.replies_sent == 1
         assert wiq.sent_calls[-1][0] == "team-1/chan-1/301"
         assert "Reply from Soren" in wiq.updated_calls[-1][2]
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_auth_required_bubbles_once_writes_status_and_clears_on_recovery(
+    tmp_path: Path,
+) -> None:
+    class AuthFlakyWorkIQ(FakeWorkIQ):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_auth = True
+            self.calls = 0
+
+        async def get_me(self) -> dict[str, Any]:
+            self.calls += 1
+            if self.fail_auth:
+                raise WorkIQAuthError(
+                    "WorkIQ re-authentication required: AADSTS530084",
+                    remedy="Run workiq auth login --account user@microsoft.com",
+                )
+            return await super().get_me()
+
+    wiq = AuthFlakyWorkIQ()
+    alerts: list[WorkIQAuthError] = []
+    config = AdapterConfig(
+        state_dir=str(tmp_path),
+        polling=PollingConfig(chat_poll_seconds=0.01, max_backoff_seconds=0.02),
+    )
+    store = StateStore(tmp_path / "state.sqlite3")
+    stop = asyncio.Event()
+
+    adapter = TeamsWorkIQAdapter(
+        config,
+        workiq=wiq,  # type: ignore[arg-type]
+        store=store,
+        on_auth_required=alerts.append,
+        dry_run=True,
+    )
+    try:
+        task = asyncio.create_task(adapter.run_forever(stop_event=stop))
+        # Wait until at least two auth failures occur; alert should still fire only once.
+        for _ in range(50):
+            if wiq.calls >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert len(alerts) == 1
+        status_path = tmp_path / "workiq-auth-status.json"
+        assert status_path.is_file()
+        doc = json.loads(status_path.read_text(encoding="utf-8"))
+        assert doc["auth_required"] is True
+        assert "user@microsoft.com" in doc["remedy"]
+
+        # Recover authentication and confirm status file clears automatically.
+        wiq.fail_auth = False
+        for _ in range(50):
+            if not status_path.exists():
+                break
+            await asyncio.sleep(0.01)
+        assert not status_path.exists()
+        stop.set()
+        await asyncio.wait_for(task, timeout=2.0)
     finally:
         store.close()

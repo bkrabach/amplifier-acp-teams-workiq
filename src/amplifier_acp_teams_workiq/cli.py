@@ -348,10 +348,19 @@ def doctor(ctx: click.Context) -> None:
         async with WorkIQClient(config.workiq) as wiq:
             try:
                 health = await wiq.health()
-                click.echo(
-                    f"[OK] WorkIQ bridge: status={health.get('status')} "
-                    f"tools={health.get('tools_count')} upstream_ready={health.get('upstream_ready')}"
-                )
+                if health.get("auth_required"):
+                    last_err = health.get("last_error") if isinstance(health.get("last_error"), dict) else {}
+                    remedy = last_err.get("remedy") or "Run `workiq auth login` in your work browser profile."
+                    click.echo(
+                        f"[FAIL] WorkIQ bridge requires re-authentication: "
+                        f"{last_err.get('message') or 'auth_required=true'} | {remedy}"
+                    )
+                    ok = False
+                else:
+                    click.echo(
+                        f"[OK] WorkIQ bridge: status={health.get('status')} "
+                        f"tools={health.get('tools_count')} upstream_ready={health.get('upstream_ready')}"
+                    )
             except Exception as exc:
                 click.echo(f"[FAIL] WorkIQ bridge health: {exc}")
                 return False
