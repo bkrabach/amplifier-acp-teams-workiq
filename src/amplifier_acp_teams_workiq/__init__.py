@@ -21,7 +21,12 @@ from amplifier_acp_teams_workiq.routing import (
     route_message,
 )
 from amplifier_acp_teams_workiq.store import StateStore
-from amplifier_acp_teams_workiq.workiq_client import RateLimitError, WorkIQClient, WorkIQError
+from amplifier_acp_teams_workiq.workiq_client import (
+    RateLimitError,
+    WorkIQAuthError,
+    WorkIQClient,
+    WorkIQError,
+)
 
 __all__ = [
     "AcpClient",
@@ -35,6 +40,7 @@ __all__ = [
     "RouteDecision",
     "StateStore",
     "TeamsWorkIQAdapter",
+    "WorkIQAuthError",
     "WorkIQClient",
     "WorkIQConfig",
     "WorkIQError",

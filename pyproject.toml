@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "amplifier-acp-teams-workiq"
-version = "0.1.0"
+version = "0.2.0"
 description = "WorkIQ-backed Microsoft Teams conversation adapter for Amplifier Constellation ACP agents"
 readme = "README.md"
 license = { file = "LICENSE" }
