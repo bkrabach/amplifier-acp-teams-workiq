@@ -4,21 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from amplifier_acp_teams_workiq.acp_client import AcpTurnResult
-from amplifier_acp_teams_workiq.adapter import TeamsWorkIQAdapter
+from amplifier_acp_teams_workiq.adapter import AdaptivePollSchedule, TeamsWorkIQAdapter
 from amplifier_acp_teams_workiq.config import (
     AdapterConfig,
     AgentConfig,
     ChatRuleConfig,
+    LoggingConfig,
     PollingConfig,
 )
+from amplifier_acp_teams_workiq.logging_utils import ErrorDeduplicator
 from amplifier_acp_teams_workiq.store import StateStore
-from amplifier_acp_teams_workiq.workiq_client import ChatSummary, WorkIQAuthError
+from amplifier_acp_teams_workiq.workiq_client import ChatSummary, WorkIQAuthError, WorkIQError
 
 
 class FakeWorkIQ:
@@ -338,5 +341,287 @@ async def test_auth_required_bubbles_once_writes_status_and_clears_on_recovery(
         assert not status_path.exists()
         stop.set()
         await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        store.close()
+
+
+def test_adaptive_poll_schedule_tracks_chat_and_channel_independently() -> None:
+    cfg = PollingConfig(
+        chat_poll_seconds=3.0,
+        channel_poll_seconds=15.0,
+        adaptive_polling=True,
+        idle_chat_poll_seconds=30.0,
+        idle_channel_poll_seconds=90.0,
+        idle_after_polls=3,
+        idle_backoff_factor=2.0,
+    )
+    sched = AdaptivePollSchedule(cfg)
+
+    # Quiet chat polls 1 & 2 stay at active cadence; channel counter & interval untouched
+    assert sched.record_chat_poll(had_activity=False) == 3.0
+    assert sched.record_chat_poll(had_activity=False) == 3.0
+    assert not sched.is_chat_idle_backed_off
+    assert sched.consecutive_idle_channel_polls == 0
+    assert sched.current_channel_interval == 15.0
+
+    # Quiet chat polls 3+ step up chat interval ONLY (never multiplying channel interval!)
+    assert sched.record_chat_poll(had_activity=False) == 6.0
+    assert sched.is_chat_idle_backed_off
+    assert not sched.is_channel_idle_backed_off
+    assert sched.current_channel_interval == 15.0
+    assert sched.record_chat_poll(had_activity=False) == 12.0
+    assert sched.record_chat_poll(had_activity=False) == 24.0
+    assert sched.record_chat_poll(had_activity=False) == 30.0
+    assert sched.record_chat_poll(had_activity=False) == 30.0
+    assert sched.current_channel_interval == 15.0
+
+    # Channel ticks step up channel interval independently
+    assert sched.record_channel_poll(had_activity=False) == 15.0
+    assert sched.record_channel_poll(had_activity=False) == 15.0
+    assert sched.record_channel_poll(had_activity=False) == 30.0
+    assert sched.record_channel_poll(had_activity=False) == 60.0
+    assert sched.record_channel_poll(had_activity=False) == 90.0
+    assert sched.is_channel_idle_backed_off
+
+    # Chat activity snaps chat back without resetting channel interval
+    assert sched.record_chat_poll(had_activity=True) == 3.0
+    assert sched.consecutive_idle_chat_polls == 0
+    assert not sched.is_chat_idle_backed_off
+    assert sched.current_channel_interval == 90.0
+
+    # Channel activity snaps channel back independently
+    assert sched.record_channel_poll(had_activity=True) == 15.0
+    assert sched.consecutive_idle_channel_polls == 0
+    assert not sched.is_channel_idle_backed_off
+
+    # Default PollingConfig has adaptive_polling=False (fixed legacy 3s/15s cadence)
+    default_sched = AdaptivePollSchedule(PollingConfig())
+    for _ in range(20):
+        assert default_sched.record_chat_poll(had_activity=False) == 3.0
+        assert default_sched.record_channel_poll(had_activity=False) == 15.0
+
+
+@pytest.mark.asyncio
+async def test_adapter_schedules_earliest_chat_or_channel_deadline_independently(
+    tmp_path: Path,
+) -> None:
+    """Verify chats & channels track idle separately and wake at the earliest surface deadline."""
+    wiq = FakeWorkIQ()
+    wiq.chats["19:dedicated"] = [_graph_msg("101", "Baseline chat")]
+    wiq.channels[("team-1", "chan-1")] = [_graph_msg("301", "Baseline channel")]
+
+    now = [1000.0]
+    cfg = AdapterConfig(
+        state_dir=str(tmp_path / "state"),
+        polling=PollingConfig(
+            chat_poll_seconds=3.0,
+            channel_poll_seconds=15.0,
+            adaptive_polling=True,
+            idle_chat_poll_seconds=30.0,
+            idle_channel_poll_seconds=90.0,
+            idle_after_polls=2,
+            idle_backoff_factor=2.0,
+        ),
+        agents={"soren": AgentConfig(id="soren", display_name="Soren", command="/bin/true")},
+        chats=[
+            ChatRuleConfig(
+                kind="chat",
+                chat_id="19:dedicated",
+                label="Dedicated",
+                trigger="all",
+                default_agent="soren",
+            ),
+            ChatRuleConfig(
+                kind="channel",
+                team_id="team-1",
+                channel_id="chan-1",
+                label="Eng",
+                trigger="prefix",
+                allowed_agents=["soren"],
+            ),
+        ],
+    )
+    store = StateStore(tmp_path / "state.sqlite3")
+    adapter = TeamsWorkIQAdapter(
+        cfg,
+        workiq=wiq,  # type: ignore[arg-type]
+        store=store,
+        clock=lambda: now[0],
+        dry_run=True,
+    )
+    try:
+        # t=1000: both chats & channels baseline (1st quiet poll each -> chat=3s, channel=15s)
+        delay, _ = await adapter._run_poll_step(3.0)
+        assert delay == 3.0
+        assert adapter._poll_schedule.consecutive_idle_chat_polls == 1
+        assert adapter._poll_schedule.consecutive_idle_channel_polls == 1
+        assert adapter._poll_schedule.current_channel_interval == 15.0
+
+        # t=1003: chat due (2nd quiet -> chat=6s, next_chat=1009); channel NOT due (next_channel=1015)
+        now[0] += delay
+        delay, _ = await adapter._run_poll_step(3.0)
+        assert delay == 6.0
+        assert adapter._poll_schedule.consecutive_idle_chat_polls == 2
+        assert adapter._poll_schedule.consecutive_idle_channel_polls == 1
+        assert adapter._poll_schedule.current_channel_interval == 15.0
+
+        # t=1009: chat due (3rd quiet -> chat=12s, next_chat=1021); channel due at 1015 -> delay=6s!
+        now[0] += delay
+        delay, _ = await adapter._run_poll_step(3.0)
+        assert delay == 6.0  # wakes for channel at 1015 instead of overshooting to 1021!
+        assert adapter._poll_schedule.current_chat_interval == 12.0
+        assert adapter._poll_schedule.current_channel_interval == 15.0
+
+        # t=1015: ONLY channel due (next_chat=1021 > 1015); channel 2nd quiet -> 30s (next_channel=1045)
+        now[0] += delay
+        delay, _ = await adapter._run_poll_step(3.0)
+        assert delay == 6.0  # next wakeup is chat at 1021!
+        assert adapter._poll_schedule.consecutive_idle_chat_polls == 3  # chats were NOT polled early!
+        assert adapter._poll_schedule.consecutive_idle_channel_polls == 2
+        assert adapter._poll_schedule.current_channel_interval == 30.0
+    finally:
+        store.close()
+
+    # Channel-only config sleeps on channel cadence, not 3s chat cadence
+    cfg_chan_only = AdapterConfig(
+        state_dir=str(tmp_path / "state2"),
+        polling=PollingConfig(chat_poll_seconds=3.0, channel_poll_seconds=15.0, adaptive_polling=False),
+        agents={"soren": AgentConfig(id="soren", display_name="Soren", command="/bin/true")},
+        chats=[
+            ChatRuleConfig(
+                kind="channel",
+                team_id="team-1",
+                channel_id="chan-1",
+                label="Eng",
+                trigger="prefix",
+                allowed_agents=["soren"],
+            )
+        ],
+    )
+    store2 = StateStore(tmp_path / "state2.sqlite3")
+    adapter2 = TeamsWorkIQAdapter(
+        cfg_chan_only,
+        workiq=wiq,  # type: ignore[arg-type]
+        store=store2,
+        clock=lambda: now[0],
+        dry_run=True,
+    )
+    try:
+        delay_ch, _ = await adapter2._run_poll_step(3.0)
+        assert delay_ch == 15.0
+    finally:
+        store2.close()
+
+
+@pytest.mark.asyncio
+async def test_adapter_adaptive_polling_and_error_deduplication_in_poll_loop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    class FlakyFetchWorkIQ(FakeWorkIQ):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_mode: str | None = "fetch"
+
+        async def list_recent_chats(self, top: int = 25) -> list[ChatSummary]:
+            if self.fail_mode == "fetch":
+                raise WorkIQError("Unknown tool: 'fetch'")
+            if self.fail_mode == "unexpected":
+                raise RuntimeError("boom unexpected")
+            return await super().list_recent_chats(top=top)
+
+    wiq = FlakyFetchWorkIQ()
+    wiq.chats["19:dedicated"] = [_graph_msg("101", "Baseline message")]
+
+    clock = [100.0]
+    dedup = ErrorDeduplicator(summary_interval_seconds=60.0, clock=lambda: clock[0])
+
+    cfg = AdapterConfig(
+        state_dir=str(tmp_path / "state"),
+        polling=PollingConfig(
+            chat_poll_seconds=3.0,
+            max_backoff_seconds=60.0,
+            adaptive_polling=True,
+            idle_chat_poll_seconds=30.0,
+            idle_after_polls=2,
+            idle_backoff_factor=2.0,
+        ),
+        logging=LoggingConfig(error_summary_interval_seconds=60.0),
+        agents={"soren": AgentConfig(id="soren", display_name="Soren", command="/bin/true")},
+        chats=[
+            ChatRuleConfig(
+                kind="chat",
+                chat_id="19:dedicated",
+                label="Dedicated",
+                trigger="all",
+                default_agent="soren",
+            )
+        ],
+    )
+    store = StateStore(tmp_path / "state.sqlite3")
+
+    async def fake_runner(
+        agent: AgentConfig, prompt: str, prior_session: str | None
+    ) -> AcpTurnResult:
+        return AcpTurnResult(
+            session_id="sess-1",
+            text="Done",
+            passed=False,
+            stop_reason="end_turn",
+            agent_info={},
+            session_loaded=False,
+        )
+
+    adapter = TeamsWorkIQAdapter(
+        cfg,
+        workiq=wiq,  # type: ignore[arg-type]
+        store=store,
+        turn_runner=fake_runner,  # type: ignore[arg-type]
+        error_deduplicator=dedup,
+        dry_run=True,
+    )
+    try:
+        with caplog.at_level(logging.INFO, logger="amplifier_acp_teams_workiq"):
+            # 1. Repeated identical WorkIQ errors: 1st logs full warning, next 4 suppressed
+            backoff = 3.0
+            for _ in range(5):
+                _, backoff = await adapter._run_poll_step(backoff)
+                clock[0] += 5.0
+            err_records = [r for r in caplog.records if "Unknown tool: 'fetch'" in r.getMessage()]
+            assert len(err_records) == 1
+
+            # 2. After summary interval elapses, emits concise summary with count
+            clock[0] += 60.0
+            _, backoff = await adapter._run_poll_step(backoff)
+            summary_records = [r for r in caplog.records if "suppressed 5x" in r.getMessage()]
+            assert len(summary_records) == 1
+            assert "total 6x" in summary_records[0].getMessage()
+
+            # 3. Switch to unexpected RuntimeError: logs full traceback once, suppresses repeats
+            wiq.fail_mode = "unexpected"
+            clock[0] += 5.0
+            _, backoff = await adapter._run_poll_step(backoff)
+            for _ in range(3):
+                clock[0] += 5.0
+                _, backoff = await adapter._run_poll_step(backoff)
+            tb_records = [r for r in caplog.records if "Unexpected poll failure" in r.getMessage()]
+            assert len(tb_records) == 1
+            assert tb_records[0].exc_info is not None
+
+            # 4. Recover -> emits recovery summary for suppressed repeats
+            wiq.fail_mode = None
+            delay, backoff = await adapter._run_poll_step(backoff)
+            assert any("Poll recovered after repeated error" in r.getMessage() for r in caplog.records)
+            assert delay == 3.0  # 1st quiet (baseline) poll stays active
+
+            # 5. Subsequent quiet polls step up adaptively
+            delay2, backoff = await adapter._run_poll_step(backoff)
+            assert delay2 == 6.0
+            delay3, backoff = await adapter._run_poll_step(backoff)
+            assert delay3 == 12.0
+
+            # 6. New human message snaps immediately back to active 3.0s cadence
+            wiq.chats["19:dedicated"].insert(0, _graph_msg("102", "Wake up Soren"))
+            delay_active, backoff = await adapter._run_poll_step(backoff)
+            assert delay_active == 3.0
     finally:
         store.close()

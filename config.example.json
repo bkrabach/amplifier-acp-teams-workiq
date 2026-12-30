@@ -9,7 +9,18 @@
     "chat_poll_seconds": 3.0,
     "channel_poll_seconds": 15.0,
     "top_chats": 25,
-    "max_backoff_seconds": 60.0
+    "max_backoff_seconds": 60.0,
+    "adaptive_polling": true,
+    "idle_chat_poll_seconds": 30.0,
+    "idle_channel_poll_seconds": 90.0,
+    "idle_after_polls": 10,
+    "idle_backoff_factor": 1.5
+  },
+  "logging": {
+    "file_path": "~/Library/Application Support/AmplifierTeamsWorkIQ/adapter.log",
+    "max_bytes": 5242880,
+    "backup_count": 3,
+    "error_summary_interval_seconds": 300.0
   },
   "state_dir": "~/Library/Application Support/AmplifierTeamsWorkIQ",
   "working_indicator": "both",
@@ -19,10 +30,22 @@
     "soren": {
       "display_name": "Soren",
       "aliases": ["soren"],
+      "transport": "stdio",
       "command": "/path/to/AgentInstance/soren/bin/agent-instance",
       "args": ["acp", "--home", "/path/to/AgentInstance/soren"],
       "token_file": "/path/to/AgentInstance/soren/secrets/acp-token",
       "cwd": "/path/to/AgentInstance/soren/workspace",
+      "timeout_seconds": 300.0,
+      "reply_prefix": "**[{display_name} · AI]**\n\n"
+    },
+    "remote-agent": {
+      "display_name": "Remote Agent",
+      "aliases": ["remote"],
+      "transport": "wss",
+      "url": "wss://agent-host.example.ts.net:8443/api/v1/acp",
+      "token_file": "~/Library/Application Support/AmplifierTeamsWorkIQ/remote-agent.token",
+      "ca_cert": "~/Library/Application Support/AmplifierTeamsWorkIQ/remote-agent-ca.crt",
+      "cwd": "/srv/agent-instance/workspace",
       "timeout_seconds": 300.0,
       "reply_prefix": "**[{display_name} · AI]**\n\n"
     }
@@ -45,7 +68,7 @@
       "label": "Shared Team Chat",
       "trigger": "prefix",
       "default_agent": null,
-      "allowed_agents": ["soren"],
+      "allowed_agents": ["soren", "remote-agent"],
       "allow_self_messages": true,
       "history_limit": 20,
       "enabled": true
